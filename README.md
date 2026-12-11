@@ -19,11 +19,12 @@ see where option gamma sits without paying for a GEX service.
 - **Market data you control.** Your own Alpaca keys (the free plan works). REST only, rate capped.
 - **Free and MIT licensed.** No paid tier.
 
-> **New in v1.4.0: an optional Schwab source.** With a Schwab brokerage account and a free Schwab
-> developer app, SPX and NDX come from Schwab in real time, and NDX (map and /NQ Futures view) works again.
-> Without Schwab nothing changes: SPX comes from Alpaca, open interest from OCC. Cboe has blocked apps from
-> its free delayed quotes since Nov 20, 2026, so without Schwab NDX stays unavailable; QQQ tracks the same
-> index. See [Data sources](#data-sources).
+> **New in v1.5.0: one-click install, voice alerts and the expected move.** Download the release zip, double-click `install.bat`
+> and it sets everything up (installing Python if you need it), adds a desktop shortcut and opens the app; no
+> Node.js needed. On the Live Map, **Voice alerts** speak when price crosses the gamma flip, nears or breaks a
+> wall, or reaches an expected move edge, and when a wall or the flip moves and holds. Each one switches on
+> its own. The **expected move** band (the 0DTE at-the-money straddle, fixed at 10:00) is drawn on the map.
+> See [Quick start](#quick-start), [Voice alerts](#voice-alerts) and [Expected move](#expected-move).
 
 **[Quick start](#quick-start)** · **[Releases](https://github.com/simonro/Edge-GEX-Lab/releases)** · **[Privacy](#privacy-and-your-data)**
 
@@ -84,6 +85,11 @@ tickers, no settings. If a newer version exists, a banner on the page and a line
 window link to the release notes; nothing is downloaded or installed. It is silent when you are
 offline, demo mode never checks, and `set GEXLAB_NO_UPDATE_CHECK=1` before `launch.bat` turns it off.
 
+**Voice alerts** (optional, off by default): the browser speaks them with a voice you pick. Edge's
+"Online (Natural)" and Chrome's "Google" voices send the spoken line (for example "S P X crossed above the
+gamma flip, 7,285.") to Microsoft or Google to be read aloud; the Windows voices stay on your computer. The
+menu says which kind you picked.
+
 ### API keys
 
 Keys live in `.env` on your machine, which is never committed. Do not share or commit `.env` files,
@@ -126,14 +132,26 @@ advice.
 
 ## Quick start
 
-Requirements: [Python 3.11 or newer](https://www.python.org/downloads/), [Node.js LTS](https://nodejs.org/),
-and an [Alpaca](https://alpaca.markets/) account for its free API keys (every map needs them).
+Requirements: Windows 10 or 11 and an [Alpaca](https://alpaca.markets/) account for its free API keys
+(every map needs them). The installer gets Python for you if it is missing.
 
-**Windows, two steps:** download or clone the repo, then double-click
+**Windows, one double-click:**
 
-1. `setup.bat`, once. It installs everything, builds the web page and creates `.env` for your keys.
-   Open `.env` and paste your Alpaca key and secret.
-2. `launch.bat`, every time. It opens http://127.0.0.1:8240.
+1. Download `Edge-GEX-Lab-vX.Y.Z.zip` from the [latest release](https://github.com/simonro/Edge-GEX-Lab/releases/latest)
+   (the zip under Assets, not "Source code": it has the web page prebuilt, so no Node.js is needed) and unzip it.
+2. Double-click `install.bat`. If Python 3.11 or newer is missing it asks, then installs Python 3.13 with
+   winget. It sets everything up, creates `.env` for your keys, puts an **Edge GEX Lab** shortcut on
+   your desktop and opens http://127.0.0.1:8240.
+3. Open `.env` in that folder and paste your Alpaca key and secret, then close the app window and start
+   it again from the desktop shortcut. Next time the shortcut is all you need.
+
+Extract the zip first (right-click, Extract All): `install.bat` cannot run from inside it. If Windows warns
+about a file from the internet, right-click the zip, open Properties, tick Unblock, then extract it again.
+On a work computer, a policy that blocks PowerShell scripts stops the installer: use the manual setup below. Run `install.bat` again any time: finished steps are skipped. `install.bat /nolaunch`
+sets up without starting the app, and `GEXLAB_NO_SHORTCUT=1` skips the desktop shortcut.
+
+**From a git clone:** the same `install.bat`. A clone has no prebuilt page, so it also needs
+[Node.js LTS](https://nodejs.org/), which the installer offers to install with winget.
 
 **Try it first with no keys and no network:** `launch.bat demo` (or set `GEXLAB_DEMO=1` before
 starting the server) serves synthetic fixtures for SPY, QQQ, SPX, NDX and NVDA. Every screen carries a
@@ -156,7 +174,7 @@ in an empty folder and paste this prompt:
 ```text
 Install Edge GEX Lab on this computer from github.com/simonro/Edge-GEX-Lab. Follow the README Quick start
 exactly. First check that Python 3.11+ and Node.js LTS are installed, and if one is missing, tell me
-instead of installing it. Then run the setup, start the app and confirm http://127.0.0.1:8240 opens.
+instead of installing it. Then run the manual setup, start the app and confirm http://127.0.0.1:8240 opens.
 Do not add any API keys. Show me where the .env file is so I can paste my own Alpaca keys.
 ```
 
@@ -165,7 +183,8 @@ loads from your own data feed.
 
 **If the web build fails on Windows** with "An Application Control policy has blocked this file":
 that is Smart App Control blocking a native build helper. The project builds with the WebAssembly
-version of Rollup to avoid it, so delete `web\node_modules` and run `setup.bat` again.
+version of Rollup to avoid it, so delete `web\node_modules` and run `install.bat` again. The release zip
+skips the build entirely.
 
 ## Updating to a new release
 
@@ -173,10 +192,11 @@ Your keys (`.env`) and caches (`data/`) are not part of a release, so an update 
 When a new release is out, the app tells you with a banner at the top of the page (once a day, see
 Privacy above), linking to its release notes.
 
-**If you cloned with git:** `git pull`, then `setup.bat` (it rebuilds the page), then `launch.bat`.
+**If you cloned with git:** `git pull`, then `install.bat` (it rebuilds the page and starts the app).
 
-**If you downloaded the ZIP:** unzip the new version into a new folder, copy `.env` across, run
-`setup.bat` once, then `launch.bat`.
+**If you downloaded the zip:** unzip the new version into a new folder, copy `.env` and the `data` folder
+across (your saved maps and history live there) and run `install.bat` there. It points the desktop
+shortcut at the new folder.
 
 ## Configuration
 
@@ -193,6 +213,7 @@ Privacy above), linking to its release notes.
 | `GEXLAB_PORT` (environment variable, not `.env`) | Port for `launch.bat` and the web dev server's proxy, 8240 by default. Example: `set GEXLAB_PORT=8250` then `launch.bat`. For the manual start, pass the same number to `--port`. |
 | `GEXLAB_NO_BROWSER` (environment variable, not `.env`) | `1` stops `launch.bat` from opening your browser. |
 | `GEXLAB_NO_UPDATE_CHECK` (environment variable, not `.env`) | `1` turns off the once-a-day check for a new release on GitHub. |
+| `GEXLAB_STRADDLE_INDICATIVE` (environment variable, not `.env`) | `1` shows the expected move on Alpaca's free indicative feed too (off by default: those quotes are delayed). |
 | `GEXLAB_DEMO` (environment variable, not `.env`) | `1` serves the synthetic demo fixtures, the same as `launch.bat demo`. |
 | `GEXLAB_RECAP_MODEL` (environment variable, not `.env`) | Optional model name passed to your `claude` CLI for "Explain this map". |
 
@@ -267,7 +288,8 @@ wall and gamma flip. In thinkorswim open Studies, Edit studies, Create, paste it
 it and click OK. During market hours the lab logs each level whenever it changes, so the study shows where
 each level started (cyan) and every move after that (call wall green, put wall magenta, flip yellow).
 thinkorswim cannot read outside data, so the lines do not move by themselves: click TOS again and paste
-over the study to update it. With the Futures view on, the levels come in /ES or /NQ prices.
+over the study to update it. With the Futures view on, the levels come in /ES or /NQ prices. When the
+day's expected move is set, the study adds it as two dashed gray lines (EM+ and EM-).
 
 ## SPX on Alpaca
 
@@ -285,6 +307,34 @@ SPXW weeklies) with the same OCC open interest: 14 of 14 contracts checked match
 - **NDX** is not on Alpaca. Connect Schwab for a real-time NDX map; without it the map shows that Cboe
   blocks NDX. QQQ tracks the same index.
 - **Keys.** SPX now needs your Alpaca keys, like every other map.
+
+## Expected move
+
+The map draws the day's **expected move**: the price of today's at-the-money 0DTE straddle (call plus put,
+interpolated between the two strikes around spot), added to and taken from spot. The first valid value
+from 10:00 ET on is fixed for the day, so the band does not chase price; before 10:00 it shows live and
+says so. It appears as two dashed lines tagged EXPECTED MOVE, a Levels tile, and two dashed plots (EM+ and
+EM-) in the TOS study. An edge outside the chart's zoom is pinned to that border with an arrow and its real
+price. Only PM-settled contracts count, and each leg needs a fresh, tight quote, or the band is left out
+rather than guessed.
+
+It needs a real-time option feed: Schwab, or Alpaca with an OPRA subscription. Alpaca's free indicative
+feed is delayed and repriced, so the band stays off there unless you set `GEXLAB_STRADDLE_INDICATIVE=1`.
+The straddle price tends to run larger than the day's actual move. It is context, not a forecast.
+
+## Voice alerts
+
+The **Voice alerts** button on the Live Map speaks what happens on the ticker on screen, during market hours
+and only while the feed is fresh. Pick what you hear:
+
+- **Price action:** price crosses the gamma flip (0.1% past it, then 10 minutes quiet), nears a wall
+  (within 0.1%), breaks the call wall up or the put wall down, or reaches an edge of the 10:00 expected move.
+- **Level moves:** a wall moves to a new strike and holds there 15 minutes, or the flip moves 0.3% or more
+  and holds 15 minutes. About half of all wall changes undo within 15 minutes, so they are not announced.
+
+In the Futures view the prices are spoken as /ES equivalents. The thresholds come from 35 recorded
+sessions: one ticker averaged about 10 alerts a session, up to about 25 on a choppy day. Keep the tab open;
+browsers slow hidden tabs, so an alert can arrive up to a minute late. Context only, not a trade call.
 
 ## Futures view
 

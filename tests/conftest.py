@@ -12,6 +12,14 @@ def pytest_configure(config):  # noqa: D103
 
 
 @pytest.fixture(autouse=True)
+def _straddle_anchor_in_tmp(monkeypatch, tmp_path):
+    """No test writes a straddle move anchor into the real data/levels folder."""
+    from gexlab import straddle
+    monkeypatch.setattr(straddle, "_path",
+                        lambda ticker, d: tmp_path / "levels" / f"{ticker.upper()}_{d.isoformat()}_straddle.json")
+
+
+@pytest.fixture(autouse=True)
 def _no_update_check(monkeypatch):
     """Tests never ask GitHub for releases; test_update_check turns it back on with an injected fetch."""
     monkeypatch.setenv("GEXLAB_NO_UPDATE_CHECK", "1")

@@ -11,6 +11,7 @@ from pathlib import Path
 import logging
 
 from gexlab import config, magnitude, store
+from gexlab import straddle
 from gexlab.engine import dex as DX
 from gexlab.engine import gex as G
 from gexlab.engine import voldrift as VD
@@ -432,6 +433,7 @@ def build_map(ticker: str, expiries: list[str] | None, signed: bool) -> dict:
         "magnitude": _magnitude(ticker, chain, call_tot, put_tot, spot, cal, now),
         "dex": _dex(sel, spot, chain, quotes["usable"]),
         "vol_drift": _vol_drift(ticker, chain, cal, now, market_open, lv.regime if quotes["usable"] else None),
+        "straddle_move": straddle.payload(ticker, chain, cal, now, stale=stale),
         "quotes": quotes,
         "levels": {"call_wall": lv.call_wall, "put_wall": lv.put_wall,
                    "zero_gamma": lv.zero_gamma, "nearest_zero_gamma": lv.nearest_zero_gamma,
@@ -999,7 +1001,7 @@ def tos_script(ticker: str, target: str = "index") -> dict:
     target "futures" converts to the front /ES or /MNQ contract with the Futures view's current ratio and basis."""
     from gexlab import tos
     ticker = ticker.upper()
-    chain, _, _ = cached_chain(ticker)          # a refresh here also logs the newest levels
+    chain, _, stale = cached_chain(ticker)      # a refresh here also logs the newest levels
     now = chain.as_of if config.is_demo() else utc_now()
     cal = get_calendar(now)
     d = ny_today(now)
@@ -1021,9 +1023,11 @@ def tos_script(ticker: str, target: str = "index") -> dict:
                   note=(f"Converted with the current basis {cv['basis']:+.2f}"
                         + (f" and ratio {cv['ratio']:.4f}" if cv["ratio"] != 1 else "")
                         + "; earlier positions use today's basis too, so they are estimates."))
-    text = tos.script(ticker, d, rows, generated=now, **kw)
+    band = straddle.payload(ticker, chain, cal, now, stale=stale).get("band")
+    text = tos.script(ticker, d, rows, generated=now, straddle=band, **kw)
     return {"ticker": ticker, "target": target, "contract": contract, "date": d.isoformat(), "positions": len(rows),
-            "first_at": rows[0]["ts"] if rows else None, "script": text}
+            "first_at": rows[0]["ts"] if rows else None,
+            "straddle": band is not None, "script": text}
 
 
 def futures_view(ticker: str, override_price: float | None = None, override_basis: float | None = None) -> dict:

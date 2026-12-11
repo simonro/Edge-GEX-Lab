@@ -113,7 +113,8 @@ def _fmt(x: float) -> str:
 
 
 def script(ticker: str, d: date, log: list[dict], *, label: str, ratio: float = 1.0, basis: float = 0.0,
-           tick: float | None = None, generated: datetime | None = None, note: str = "") -> str:
+           tick: float | None = None, generated: datetime | None = None, note: str = "",
+           straddle: dict | None = None) -> str:
     """The thinkScript study. ratio/basis/tick convert each level (ETF or index -> futures); defaults keep it as is."""
     conv = (lambda v: round(math.floor((v * ratio + basis) / tick + 0.5) * tick, 2)) if tick else (lambda v: v)
     gen = (generated or datetime.now(UTC)).astimezone(NY)
@@ -145,4 +146,33 @@ def script(ticker: str, d: date, log: list[dict], *, label: str, ratio: float = 
                   f"{ident}.AssignValueColor(if {ident}N <= 0 then {FIRST_COLOR} else {color});",
                   f"AddChartBubble(today and isLast and !IsNaN({ident}V), {ident}V, \"{short} \" + AsText({ident}V), "
                   f"if {ident}N <= 0 then {FIRST_COLOR} else {color}, yes);", ""]
+    if straddle and straddle.get("upper") is not None and straddle.get("lower") is not None:
+        lines += _straddle_lines(straddle, conv, ratio if tick else 1.0)
     return "\n".join(lines)
+
+
+SM_COLOR = "Color.LIGHT_GRAY"
+
+
+def _ms(iso: str) -> int:
+    return int(datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp() * 1000)
+
+
+def _straddle_lines(band: dict, conv, ratio: float = 1.0) -> list[str]:
+    """The day's expected move band (gexlab/straddle.py, the 0DTE straddle): two dashed gray lines from the anchor time on."""
+    at = band.get("anchored_at")
+    start = f"t >= {_ms(at)} and " if at else ""
+    when = (f"anchored at {datetime.fromisoformat(at.replace('Z', '+00:00')).astimezone(NY):%H:%M} ET" if at
+            else "live, before the 10:00 anchor (copy again after 10:00)")
+    lines = [f"# Expected move: the 0DTE at-the-money straddle, +/-{_fmt(round(float(band['move']) * ratio, 2))} around "
+             f"{_fmt(conv(float(band['spot'])))}, {when}. What the market charges for the day's move, not a forecast."]
+    for ident, val, short in (("ExpMoveUp", float(band["upper"]), "EM+"), ("ExpMoveDn", float(band["lower"]), "EM-")):
+        lines += [f"def {ident}V = if {start}today then {_fmt(conv(val))} else Double.NaN;",
+                  f"plot {ident} = {ident}V;",
+                  f"{ident}.SetPaintingStrategy(PaintingStrategy.HORIZONTAL);",
+                  f"{ident}.SetStyle(Curve.MEDIUM_DASH);",
+                  f"{ident}.SetLineWeight(1);",
+                  f"{ident}.SetDefaultColor({SM_COLOR});",
+                  f"AddChartBubble(today and isLast and !IsNaN({ident}V), {ident}V, \"{short} \" + AsText({ident}V), "
+                  f"{SM_COLOR}, yes);", ""]
+    return lines

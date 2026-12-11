@@ -271,6 +271,8 @@ export interface GexMap {
   /** null only when the block could not be built; absent from older payloads. */
   vol_drift?: VolDrift | null;
   dex?: Dex | null;
+  /** The day's 0DTE straddle move band (display only). Absent from older payloads. */
+  straddle_move?: StraddleMove | null;
   /** usable false: no valid contract within 10% of spot, so the levels are unavailable, not neutral or zero.
    *  reason "no_live_quotes": no bid, ask or IV anywhere in the selection (Cboe's first minutes after the open). */
   quotes?: { usable: boolean; reason: "no_live_quotes" | "no_usable_contracts" | null; live: number };
@@ -284,6 +286,30 @@ export interface GexMap {
   capture_alert?: { kind: "missing" | "late" | "invalid"; text: string } | null;
   lead: string;
   warnings: string[];
+}
+
+export interface StraddleBand {
+  move: number;
+  spot: number;
+  upper: number;
+  lower: number;
+  expiry: string;
+  strikes: number[];
+  straddles: number[];
+  feed: string;
+  /** ISO time the band was frozen (the first valid straddle at or after 10:00 ET); null before 10:00 (live band). */
+  anchored_at: string | null;
+}
+
+/** phase anchored: band is the day's band. pre_anchor: band is live until 10:00. pending: open, nothing valid yet.
+ *  none: closed with no band today. live.move is what the straddle charges now ("left"). */
+export interface StraddleMove {
+  phase: "anchored" | "pre_anchor" | "pending" | "none";
+  band: StraddleBand | null;
+  live: { move: number | null; at: string | null; reason: string | null } | null;
+  reason: string | null;
+  reason_text: string | null;
+  demo?: boolean;
 }
 
 export interface LiveSpot {
