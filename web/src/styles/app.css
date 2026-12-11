@@ -2572,6 +2572,10 @@ button.cell {
   box-shadow: 0 16px 40px -12px rgba(0, 0, 0, 0.9);
   font-size: 12px;
 }
+.va-pop.right {
+  left: auto;
+  right: 0;
+}
 .va-row {
   display: grid;
   grid-template-columns: 18px 1fr;
