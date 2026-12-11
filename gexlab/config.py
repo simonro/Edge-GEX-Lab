@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 # ---------------------------------------------------------------- identity
-APP_VERSION = "1.4.0"            # The public release this build is. Bump it before tagging a release: the update check
+APP_VERSION = "1.5.0"            # The public release this build is. Bump it before tagging a release: the update check
                                  # (gexlab/update_check.py) compares it with GitHub's latest release tag.
 UPDATE_REPO = "simonro/Edge-GEX-Lab"  # Where the update check looks for releases (the public repo).
 UPDATE_EVERY_H = 24              # At most one update check a day; the answer is cached in CACHE_DIR.
@@ -240,6 +240,12 @@ OI_NULL_AMBIGUOUS_MAX_FRAC = 0.50  # Alpaca returns open_interest null, never 0,
                                  # as zero only while the OI feed is healthy: of the series that traded on or before the
                                  # OI date, at most this share may lack a record. Above it the feed is treated as broken
                                  # and the nulls stay unknown (they count against coverage).
+
+# ---------------------------------------------------------------- straddle move (display only, 2026-12-08)
+STRADDLE_ANCHOR_AT = time(10, 0)  # The first valid 0DTE straddle move from 10:00 ET on is the day's band.
+STRADDLE_INDICATIVE = os.getenv("GEXLAB_STRADDLE_INDICATIVE", "0") == "1"
+                                 # Alpaca's free indicative quotes are widened by Alpaca: off until one session's
+                                 # comparison against OPRA shows the straddle close enough.
 
 # ---------------------------------------------------------------- option settlement (America/New_York)
 DEFAULT_SETTLE_PM = time(16, 0)  # SPEC: PM settlement 16:00 ET (early-close aware via the calendar).

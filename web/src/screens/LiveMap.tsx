@@ -8,6 +8,7 @@ import { SOURCE_CHANGED_EVENT, openSources } from "../components/DataSources";
 import { GEX_UNITS, dayFull, dayShort, distText, gex, int, nyDay, nyTime, nyToday, pct, price, px, signed as signedNum, spotRef, strike } from "../lib/format";
 import { CURRENT_GATE, gateMin } from "../lib/gate";
 import FuturesPanel from "../components/FuturesPanel";
+import VoiceAlerts from "../components/VoiceAlerts";
 import { FUTURES_TICKERS, convOf, futPx, toFut, type FutConv, type StoredOverride } from "../lib/futures";
 import { useAsync, useNow } from "../lib/hooks";
 import { liveOf, spotOf } from "../lib/live";
@@ -552,6 +553,7 @@ export default function LiveMap({ initialTicker, onTicker }: { initialTicker: st
           ]}
         />
         <TosCopy ticker={ticker} target={futOn ? "futures" : "index"} />
+        <VoiceAlerts map={m} ticker={ticker} resetKey={`${ticker}|${selKey}|${signedMode}`} fut={conv} />
         <div className="refresh">
           <Countdown remaining={remaining} paused={paused} frac={fetchedAt ? Math.min(1, elapsed / REFRESH_S) : 0} loading={map.loading} />
           <button type="button" className="icon-btn" onClick={() => setPaused((p) => !p)} aria-label={paused ? "Resume auto refresh" : "Pause auto refresh"} title={paused ? "Resume" : "Pause"}>
@@ -1006,6 +1008,8 @@ function LevelsPanel({
       def: GEX_UNITS,
     });
   }
+  const smTile = straddleTile(m, fut);
+  if (smTile) tiles.push(smTile);
   // Futures view: price tiles show the futures equivalent large, the index (or ETF) value small. Display only.
   if (fut) {
     const src: Record<string, number | null> = {
@@ -1483,6 +1487,47 @@ const DEX_TIP =
 function dexSide(net: number): string {
   return net > 0 ? "call delta exposure larger" : net < 0 ? "put delta exposure larger" : "balanced";
 }
+const SM_TIP =
+  "Expected move: what the 0DTE at-the-money straddle (call + put) costs, the size of move today's options are priced for. It includes the option sellers' premium, so it tends to run larger than the day's actual move. Not a forecast and not one standard deviation. The band is the first valid straddle from 10:00 ET, kept for the day; 'left' is what the straddle charges now. Untested: context only, not a trade call.";
+
+/** Expected move tile (the 0DTE straddle): the day's band, or the live band before 10:00, or why there is none. Null when closed with no band. */
+function straddleTile(m: GexMap, fut: FutConv | null): Kpi | null {
+  const sm = m.straddle_move;
+  if (!sm || sm.phase === "none") return null;
+  const t = m.ticker;
+  const idx = t === "SPX" || t === "NDX";
+  const mv = (v: number) => price(v * (fut?.ratio ?? 1), fut || idx ? 1 : 2); // futures points in the Futures view
+  const label = (
+    <>
+      <i style={{ color: "var(--muted)" }} />
+      Expected move
+      <span className="mag-info" title={SM_TIP} aria-label="What the expected move means">
+        <Icon name="info" size={12} />
+      </span>
+    </>
+  );
+  const b = sm.band;
+  if (!b) {
+    return { key: "sm", label, value: "Not yet", valueClass: "word", valueStyle: { color: "var(--muted)" }, sub: sm.reason_text ?? "no valid 0DTE straddle yet" };
+  }
+  const edge = (v: number) => (fut ? futPx(toFut(v, fut)) : px(v, t));
+  const when = sm.phase === "pre_anchor" ? "live until 10:00" : b.anchored_at ? `at ${nyTime(b.anchored_at)}` : "";
+  const left = !sm.demo && sm.phase === "anchored" && sm.live?.move != null ? ` · ${mv(sm.live.move)} left` : "";
+  return {
+    key: "sm",
+    label,
+    value: `±${mv(b.move)}`,
+    sub: (
+      <>
+        {edge(b.lower)} to {edge(b.upper)}
+        {fut ? ` ${fut.root}` : ""} · {when}
+        {left}
+      </>
+    ),
+    def: sm.demo ? "Demo: priced from the fixture IVs." : `0DTE straddle around ${px(b.spot, t)}.`,
+  };
+}
+
 function dexTile(dx: Dex, onExplain?: () => void): Kpi {
   const label = (
     <>
