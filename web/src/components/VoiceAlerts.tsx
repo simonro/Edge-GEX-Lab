@@ -46,6 +46,7 @@ interface Logged {
 export default function VoiceAlerts({ map, ticker, resetKey, fut }: { map: GexMap | null; ticker: string; resetKey: string; fut: FutConv | null }) {
   const [settings, setSettingsState] = useState<Settings>(readSettings);
   const [open, setOpen] = useState(false);
+  const [alignRight, setAlignRight] = useState(false); // the chip can sit at the toolbar's right end on wide screens
   const [log, setLog] = useState<Logged[]>([]);
   const [toast, setToast] = useState<string | null>(null);
   const [, setVoicesTick] = useState(0);
@@ -150,14 +151,18 @@ export default function VoiceAlerts({ map, ticker, resetKey, fut }: { map: GexMa
         className={`chip ${settings.on && !needClick ? "on" : ""} ${needClick ? "va-blocked" : ""}`}
         aria-expanded={open}
         aria-haspopup="dialog"
-        onClick={() => setOpen((o) => !o)}
+        onClick={() => {
+          const r = box.current?.getBoundingClientRect();
+          setAlignRight(!!r && r.left + 348 > window.innerWidth);
+          setOpen((o) => !o);
+        }}
         title={needClick ? "Voice alerts are on, but the browser holds sound until you click or press a key on this page." : settings.on ? `Voice alerts on for ${ticker} (${onCount} of ${ALERT_KINDS.length} kinds)` : "Voice alerts are off. Open to switch them on and pick what to hear."}
       >
         <span className={`va-dot ${settings.on && !needClick ? "on" : ""}`} aria-hidden />
         {needClick ? "Click to allow sound" : "Voice alerts"}
       </button>
       {open && (
-        <div className="va-pop" role="dialog" aria-label="Voice alerts">
+        <div className={`va-pop ${alignRight ? "right" : ""}`} role="dialog" aria-label="Voice alerts">
           <label className="va-row va-master">
             <input type="checkbox" checked={settings.on} onChange={toggleOn} />
             <span>
