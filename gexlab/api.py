@@ -17,7 +17,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
-from gexlab import config, service, update_check
+from gexlab import config, heatmap, service, update_check
 from gexlab.sources import schwab
 from gexlab.sources.base import SourceError
 
@@ -135,7 +135,8 @@ def expirations(ticker: str):
 
 
 @app.get("/api/map")
-def gex_map(ticker: str, expiries: str | None = None, signed: bool = True):
+def gex_map(ticker: str, expiries: str | None = None, signed: bool = True,
+            positions: str = Query("oi", pattern="^(oi|oi_vol)$")):
     exp = None
     if expiries:
         try:
@@ -143,7 +144,24 @@ def gex_map(ticker: str, expiries: str | None = None, signed: bool = True):
         except ValueError:
             raise HTTPException(400, "expiries must be YYYY-MM-DD, comma separated")
     try:
-        return service.build_map(_ticker(ticker), exp, signed)
+        return service.build_map(_ticker(ticker), exp, signed, positions)
+    except SourceError as e:
+        raise _vendor_error(e)
+
+
+@app.get("/api/heatmap")
+def heatmap_view(ticker: str, view: str = Query("board", pattern="^(board|session|profiles|pane)$"),
+                 positions: str = Query("oi", pattern="^(oi|oi_vol)$"), expiries: str | None = None,
+                 range: float = Query(5, gt=0, le=10)):
+    """Heatmap views beside the map (display only): board, session, profiles or pane."""
+    exp = None
+    if expiries:
+        try:
+            exp = [date.fromisoformat(x.strip()).isoformat() for x in expiries.split(",") if x.strip()]
+        except ValueError:
+            raise HTTPException(400, "expiries must be YYYY-MM-DD, comma separated")
+    try:
+        return heatmap.build(_ticker(ticker), view, positions, exp, range)
     except SourceError as e:
         raise _vendor_error(e)
 

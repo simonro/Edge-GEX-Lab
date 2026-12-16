@@ -4,6 +4,9 @@ import type {
   Expirations,
   FuturesView,
   GexMap,
+  HeatMap,
+  HeatPositions,
+  HeatView,
   Health,
   Recap,
   Replay,
@@ -77,8 +80,8 @@ export const api = {
   tickers: () => http<Tickers>("/api/tickers"),
   search: (term: string) => http<SearchHit[]>(`/api/search?${q({ q: term })}`),
   expirations: (ticker: string) => http<Expirations>(`/api/expirations?${q({ ticker })}`),
-  map: (ticker: string, expiries: string[], signed: boolean) =>
-    http<GexMap>(`/api/map?${q({ ticker, expiries: expiries.join(","), signed })}`),
+  map: (ticker: string, expiries: string[], signed: boolean, positions: HeatPositions = "oi") =>
+    http<GexMap>(`/api/map?${q({ ticker, expiries: expiries.join(","), signed, positions })}`),
   captures: (ticker: string, days: number) => http<CaptureRow[]>(`/api/captures?${q({ ticker, days })}`),
   replay: (ticker: string, date: string) => http<Replay>(`/api/replay?${q({ ticker, date })}`),
   recap: (ticker: string, date: string) => http<Recap>(`/api/recap?${q({ ticker, date })}`),
@@ -89,4 +92,6 @@ export const api = {
     http<FuturesView>(`/api/futures?${q({ ticker, override_price: o.overridePrice, override_basis: o.overrideBasis })}`),
   replayDates: (ticker: string) => http<ReplayDates>(`/api/replay/dates?${q({ ticker })}`),
   tos: (ticker: string, target: "index" | "futures") => http<TosScript>(`/api/tos?${q({ ticker, target })}`),
+  heatmap: (ticker: string, view: HeatView, positions: HeatPositions, expiries: string[], range: number) =>
+    http<HeatMap>(`/api/heatmap?${q({ ticker, view, positions, expiries: expiries.join(","), range })}`),
 };

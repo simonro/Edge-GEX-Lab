@@ -20,6 +20,12 @@ def _straddle_anchor_in_tmp(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _heat_minutes_in_tmp(monkeypatch, tmp_path):
+    """No test reads or writes the real saved minutes of the heat views."""
+    monkeypatch.setattr(gconfig, "HEAT_DIR", tmp_path / "heat")
+
+
+@pytest.fixture(autouse=True)
 def _no_update_check(monkeypatch):
     """Tests never ask GitHub for releases; test_update_check turns it back on with an injected fetch."""
     monkeypatch.setenv("GEXLAB_NO_UPDATE_CHECK", "1")

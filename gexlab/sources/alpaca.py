@@ -183,6 +183,38 @@ def parity_spot(snaps: dict, as_of: datetime, cal: TradingCalendar | None,
     return None
 
 
+def session_day(cal: TradingCalendar | None, today: date) -> date:
+    """The session whose volume counts as today's: today on a trading day, else the last session before it."""
+    if cal is None:
+        return today
+    try:
+        return cal.latest_session_on_or_before(today)
+    except (ValueError, KeyError, IndexError, AttributeError):   # test doubles and short calendars
+        return today
+
+
+_BARS_FEED: list[str | None] = [None]        # the stocks feed that last served minute bars (heatmap candles)
+
+
+def apply_volume(contracts: list[Contract], snaps: dict, today: date) -> None:
+    """Today's traded contracts from each snapshot's daily bar. A daily bar dated before today (New York) is a
+    previous session's volume, so it counts as 0 traded today; no snapshot leaves the volume unknown (None)."""
+    for c in contracts:
+        snap = snaps.get(c.symbol)
+        if not snap:
+            continue
+        try:                                    # display only: a malformed bar never breaks the chain fetch
+            bar = snap.get("dailyBar") or {}
+            t = parse_ts(bar.get("t"))
+            v = bar.get("v")
+            if t is None or v is None:
+                c.volume = 0 if snap.get("latestQuote") else None
+                continue
+            c.volume = max(0, int(v)) if t.astimezone(NY).date() == today else 0
+        except (TypeError, ValueError, AttributeError, OverflowError):
+            c.volume = None
+
+
 def pair_iv_from_otm(contracts: list[Contract], spot: float) -> int:
     """Use the OTM member's IV for both the call and the put at each (root, expiry, strike).
 
@@ -329,6 +361,33 @@ class AlpacaSource:
             rows = [t for t in (r.json().get("trades") or []) if t.get("p") and parse_ts(t.get("t"))]
             return Spot(float(rows[0]["p"]), parse_ts(rows[0]["t"]), f"alpaca_{feed}") if rows else None
         raise SourceError(f"no trades for {symbol}", status=last_status)
+
+    def minute_bars(self, symbol: str, start: datetime, end: datetime) -> tuple[list[dict], str]:
+        """1 minute bars [{t, o, h, l, c}] from start to end (one request, up to 1,000 bars), on the stocks feed the
+        app already uses; SIP first then IEX when it is not known yet (the free plan refuses recent SIP data).
+        Returns (bars, feed)."""
+        first = _BARS_FEED[0] or FEED_STATE["stocks"]
+        feeds = [first] if first else ["sip", "iex"]
+        if "iex" not in feeds:
+            feeds.append("iex")
+        last_status = None
+        for feed in feeds:
+            r = self._get(f"{config.ALPACA_DATA_BASE}/v2/stocks/{symbol}/bars",
+                          {"feed": feed, "timeframe": "1Min", "start": iso_z(start), "end": iso_z(end),
+                           "limit": 1000, "adjustment": "raw"})
+            last_status = r.status_code
+            if r.status_code != 200:
+                continue
+            out = []
+            for b in r.json().get("bars") or []:
+                t = parse_ts(b.get("t"))
+                vals = [b.get(k) for k in ("o", "h", "l", "c")]
+                if t is None or any(not v or v <= 0 for v in vals):
+                    continue
+                out.append({"t": t, "o": float(vals[0]), "h": float(vals[1]), "l": float(vals[2]), "c": float(vals[3])})
+            _BARS_FEED[0] = feed                # the plan refuses SIP: later refreshes go straight to IEX
+            return out, feed
+        raise SourceError(f"no minute bars for {symbol}", status=last_status)
 
     def session_close(self, symbol: str, close: datetime, hasher: Hasher | None = None) -> Spot:
         """The official regular-session close for the session ending at `close`, never an
@@ -609,6 +668,7 @@ class AlpacaSource:
                                 "(Alpaca gives no IV for same-day expiries). Walls and the flip hold up against "
                                 "OPRA, but bar sizes and net GEX can read noticeably smaller or larger.")
 
+        apply_volume(contracts, primary if feed == "opra" else indicative, session_day(cal, today))
         pair_iv_from_otm(contracts, spot.price)       # after the age check: a dropped IV is never shared
         n_unknown = sum(1 for c in contracts if iv_ok(c.iv) and c.iv_ts is None)
         n_stale = sum(1 for c in contracts if iv_ok(c.iv) and c.iv_ts is not None

@@ -72,6 +72,20 @@ def test_early_download_is_dated_one_session_earlier():
     assert occ.oi_date_for(CAL, AS_OF, AS_OF) == "2026-11-19"
 
 
+@pytest.mark.parametrize("when, want", [
+    (datetime(2026, 12, 12, 6, 0), "2026-12-10"),       # Saturday before the new file: still Thursday's
+    (datetime(2026, 12, 12, 11, 0), "2026-12-11"),      # Saturday: Friday's file is out
+    (datetime(2026, 12, 13, 3, 0), "2026-12-11"),       # Sunday, any hour
+    (datetime(2026, 12, 14, 6, 0), "2026-12-11"),       # Monday early: no newer file could exist
+    (datetime(2026, 12, 14, 10, 0), "2026-12-11"),
+    (datetime(2026, 12, 15, 6, 0), "2026-12-11"),       # Tuesday before the new file
+    (datetime(2026, 12, 15, 10, 0), "2026-12-14"),
+])
+def test_weekend_and_monday_files_carry_fridays_open_interest(when, want):
+    at = when.replace(tzinfo=NY).astimezone(UTC)
+    assert occ.oi_date_for(CAL, at, at) == want
+
+
 def test_too_few_matches_keeps_alpaca():
     cs = chain() + [contract(f"SPXW261127P0{7000 + i}000", 10) for i in range(20)]
     info = occ.apply_oi("SPX", cs, AS_OF, CAL, fetch=fetch_at(AS_OF))

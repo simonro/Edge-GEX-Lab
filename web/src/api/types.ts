@@ -169,6 +169,8 @@ export interface Magnitude {
   hedge_for_move: { move_pct: number; usd: number }[];
   hedge_for_move_method: string;
   percentile: number | null;
+  /** why there is no percentile (volume on) */
+  percentile_note?: string;
   percentile_value: number;
   percentile_basis: string;
   history_n: number;
@@ -238,6 +240,10 @@ export interface OiSource {
 
 export interface GexMap {
   ticker: string;
+  /** the positions switch: asked for, and really used ("oi" when there is no volume for today yet) */
+  positions?: HeatPositions;
+  positions_used?: HeatPositions;
+  volume_available?: boolean;
   as_of: string;
   model_version: string;
   /** basis: last_trade (in session), regular_close (market closed: official session close), payload (Cboe),
@@ -721,4 +727,79 @@ export interface FuturesView {
   warnings: string[];
   as_of: string;
   demo: boolean;
+}
+
+// ---------- heatmap views (/api/heatmap, display only)
+export type HeatView = "board" | "session" | "profiles" | "pane";
+export type HeatPositions = "oi" | "oi_vol";
+
+export interface HeatCandle {
+  t: string;
+  o: number;
+  h: number;
+  l: number;
+  c: number;
+}
+
+export interface HeatLevels {
+  call_wall: number | null;
+  put_wall: number | null;
+  flip: number | null;
+}
+
+export interface HeatCandles {
+  bars: HeatCandle[];
+  source: string | null;
+  label: string | null;
+  reason: string | null;
+  open: string | null;
+  close: string | null;
+}
+
+export interface HeatSnapshot {
+  t: string;
+  kind: "live" | "held" | "modeled";
+  gex: (number | null)[];
+  charm: (number | null)[] | null;
+}
+
+export interface HeatMap {
+  ticker: string;
+  view: HeatView;
+  positions: HeatPositions;
+  as_of: string;
+  spot: number;
+  feed: string;
+  stale: boolean;
+  volume_available: boolean;
+  range_pct: number;
+  notes: string[];
+  /** the positions really shown: "oi" when volume was asked for before the open */
+  positions_used?: "oi" | "oi_vol";
+  /** session views: false when the session shown is not the chain's own day, so no minute is modeled */
+  modeled_allowed?: boolean;
+  /** Strikes, highest first. */
+  strikes: number[];
+  levels: HeatLevels;
+  /** board */
+  expiries?: { expiry: string; call: (number | null)[]; put: (number | null)[] }[];
+  /** session, profiles, pane */
+  candles?: HeatCandles;
+  now?: { gex: (number | null)[]; charm: (number | null)[] };
+  /** profiles: "15", "30", "60"; pane: "15" */
+  ago?: Record<string, HeatSnapshot | null>;
+  /** with volume on: the minutes ago left out because the lab has no volume saved from then */
+  ago_no_volume?: number[];
+  session?: {
+    times: string[];
+    kind: ("live" | "held" | "modeled")[];
+    spot: number[];
+    /** net[column][strike] */
+    net: (number | null)[][];
+    call_wall: (number | null)[];
+    put_wall: (number | null)[];
+    flip: (number | null)[];
+    coverage: number[];
+    coverage_min: number;
+  };
 }

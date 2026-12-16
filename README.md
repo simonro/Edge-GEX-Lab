@@ -19,12 +19,10 @@ see where option gamma sits without paying for a GEX service.
 - **Market data you control.** Your own Alpaca keys (the free plan works). REST only, rate capped.
 - **Free and MIT licensed.** No paid tier.
 
-> **New in v1.5.0: one-click install, voice alerts and the expected move.** Download the release zip, double-click `install.bat`
-> and it sets everything up (installing Python if you need it), adds a desktop shortcut and opens the app; no
-> Node.js needed. On the Live Map, **Voice alerts** speak when price crosses the gamma flip, nears or breaks a
-> wall, or reaches an expected move edge, and when a wall or the flip moves and holds. Each one switches on
-> its own. The **expected move** band (the 0DTE at-the-money straddle, fixed at 10:00) is drawn on the map.
-> See [Quick start](#quick-start), [Voice alerts](#voice-alerts) and [Expected move](#expected-move).
+> **New in v1.6.0: heatmaps.** Four new views sit beside the Map: **Board** (strike by expiry), **Session** (strike by
+> minute with candles), **Profiles** (GEX and charm now against 15, 30 and 60 minutes ago) and **Price pane** (candles
+> beside the GEX bars). A switch reads every view, the Map included, from open interest alone or from open interest
+> plus today's traded volume. See [Heat views](#heat-views).
 
 **[Quick start](#quick-start)** · **[Releases](https://github.com/simonro/Edge-GEX-Lab/releases)** · **[Privacy](#privacy-and-your-data)**
 
@@ -52,10 +50,12 @@ listens on `127.0.0.1` only.
   keeps in `~/.schwabdev/tokens.db`; `SCHWAB_TOKENS_DB` moves it).
 - Small caches (option chains, the exchange calendar, daily volume) in `data/`, which is not part of
   the repo.
+- Today's minutes for the [heat views](#heat-views), in `data/cache/heat/`: implied volatility and traded volume
+  by contract for the tickers you open, about 14 MB for a full SPX day. Only the latest session is kept.
 
 ### External services
 
-**Alpaca** (your account, REST only): stock trades and daily bars for the spot price and volume, option
+**Alpaca** (your account, REST only): stock trades, daily bars and one-minute bars for the spot price, volume and candles, option
 contracts and option quotes, SPX included. It receives your API keys and the tickers you open. It never receives an
 order: the app calls no trading endpoint and never opens a websocket.
 
@@ -66,7 +66,7 @@ allow no commercial use; you download it yourself, for personal research. If OCC
 map falls back to Alpaca open interest and says so.
 
 **Schwab** (optional, your account, REST only): only when you set Schwab keys and sign in. Real-time
-SPX and NDX option chains from `api.schwabapi.com`, plus the sign-in itself. It receives your app key,
+SPX and NDX option chains and one-minute index prices from `api.schwabapi.com`, plus the sign-in itself. It receives your app key,
 your sign-in and the index you open. The app reads market data only: it calls no account or trading
 endpoint and never opens Schwab's streamer.
 
@@ -103,6 +103,8 @@ caches or screenshots with your account details.
   search stay as one-click chips beside the search box (the last 6, kept in your browser).
 - **Net GEX size**: net and gross GEX per 1% move and per typical day (14-session ATR), as a share of
   the ticker's 20-day average dollar volume. Indexes show none: their hedging trades mostly in futures.
+- **Heat views**: Board, Session, Profiles and Price pane, four more ways to look at the same GEX, with candles.
+  See [Heat views](#heat-views).
 - **Trade guidance**: the environment (trend in negative gamma, mean reversion in positive gamma, mixed
   when influence is low), levels to watch with distance from spot, 2 to 4 scenarios with entry, stop
   and map-level targets (reward at least equal to risk), what would change the picture, and the
@@ -226,8 +228,8 @@ shortcut at the new folder.
 - **Open interest is daily and one session behind** for every tool, because OCC publishes it once a
   day. Since v1.3.1 it comes straight from OCC, joined to Alpaca's contracts by OCC symbol (before, from
   Cboe's payload, which now blocks apps). OCC prints no date, so the date is inferred: Alpaca's when the
-  numbers match Alpaca's, otherwise the session before the download day, and one session earlier for a
-  download before 07:00 ET. If OCC is unavailable the map falls back to Alpaca open interest, which
+  numbers match Alpaca's, otherwise the last session before the download day. A download before 07:00 ET
+  counts as the day before, because the new file may not be out yet. If OCC is unavailable the map falls back to Alpaca open interest, which
   usually runs one session older still, and says so. The OI date is on the map.
 - **Feeds.** Alpaca OPRA (paid) gives live quotes and the IV is solved from the mid; Alpaca's free
   indicative feed gives a modified quote with its own IV. Alpaca computes no IV for contracts that expire
@@ -321,6 +323,34 @@ rather than guessed.
 It needs a real-time option feed: Schwab, or Alpaca with an OPRA subscription. Alpaca's free indicative
 feed is delayed and repriced, so the band stays off there unless you set `GEXLAB_STRADDLE_INDICATIVE=1`.
 The straddle price tends to run larger than the day's actual move. It is context, not a forecast.
+
+## Heat views
+
+The tabs above the chart switch between the Map and four more views of the same GEX. They are context,
+untested, and always signed (calls positive, puts negative).
+
+![Board view on synthetic demo data: net GEX by strike and expiry, with the walls tagged](docs/screenshot-heat-board.png)
+
+![Profiles view on synthetic demo data: candles beside GEX and charm bars with marks from 15 minutes ago](docs/screenshot-heat-profiles.png)
+
+- **Board**: strikes down, expiries across, so you see which date makes a level big.
+- **Session**: strikes down, the day's minutes across, candles on top, with the path of each wall and the flip.
+  Each minute has its own color scale, so compare strikes within a minute, not brightness between two times.
+- **Profiles**: candles beside the GEX and charm bars. A white circle, yellow square and orange triangle mark
+  where each bar was 15, 30 and 60 minutes ago.
+- **Price pane**: candles on the same price scale as the GEX bars.
+
+**Open interest or OI + today's volume.** The switch changes the Map and all four views. Open interest is fixed
+for the day. Volume has no side and counts closing trades too, so with it on each side is an upper bound on
+today's positions. Don't compare the dollars between the two. Guidance and voice alerts always use open interest.
+
+**Where the minutes come from.** While the market is open, the lab keeps each minute it fetches for the ticker on
+screen, and saves it so a relaunch keeps it. Minutes it did not fetch are rebuilt from today's open interest and
+implied volatility, and the page labels them modeled. Those have no volume, so past marks with volume on appear
+only for minutes the lab saved.
+
+**Candles.** Stocks and ETFs use Alpaca's one-minute bars. SPX uses Schwab when it is connected, otherwise SPY
+scaled to SPX, and the label above the chart says which. NDX candles need Schwab.
 
 ## Voice alerts
 

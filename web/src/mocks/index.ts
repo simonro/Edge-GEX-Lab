@@ -1033,6 +1033,8 @@ export async function mockFetch(path: string, init?: RequestInit): Promise<unkno
     }
     case "/api/scorecard":
       return scorecard();
+    case "/api/heatmap":
+      throw new Error("The mock build has no heatmap views: run the API with GEXLAB_DEMO=1 for synthetic ones");
     case "/api/futures":
       throw new Error("The mock build has no Futures view: run the API with GEXLAB_DEMO=1 for a synthetic one");
     default:

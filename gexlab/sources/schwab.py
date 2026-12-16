@@ -35,7 +35,7 @@ from pathlib import Path
 from dotenv import dotenv_values
 
 from gexlab import config
-from gexlab.engine.calendar import UTC, TradingCalendar, ny_today, valuation_time
+from gexlab.engine.calendar import NY, UTC, TradingCalendar, ny_today, valuation_time
 from gexlab.engine.gex import iv_ok
 from gexlab.models import Chain, Contract, Spot, parse_occ
 from gexlab.sources.base import SourceError
@@ -271,6 +271,35 @@ def fetch_raw(ticker: str, as_of: datetime, dates: tuple | None = None) -> bytes
     return r.content
 
 
+def minute_bars(ticker: str, day) -> list[dict]:
+    """Today's 1 minute candles (regular session) from Schwab price history: [{t (UTC datetime), o, h, l, c}].
+    Indexes use their $ symbol. Raises SourceError or AuthRequired like the chain call."""
+    creds = load_credentials()
+    if creds is None:
+        raise AuthRequired("Schwab keys are not set")
+    client = _client(creds)
+    start = datetime.combine(day, datetime.min.time(), tzinfo=NY)
+    r = client.price_history(market_symbol(ticker), periodType="day", frequencyType="minute", frequency=1,
+                             startDate=start, endDate=start + timedelta(days=1), needExtendedHoursData=False)
+    if r.status_code == 401:
+        _drop_client()
+        raise AuthRequired(f"Schwab rejected the sign-in (401). {SIGN_IN_HINT}", status=401)
+    if r.status_code != 200:
+        raise SourceError(f"Schwab price history answered {r.status_code}", status=r.status_code)
+    try:
+        rows = (r.json() or {}).get("candles") or []
+    except ValueError:
+        raise SourceError("Schwab price history returned something other than JSON") from None
+    out = []
+    for b in rows:
+        t = _ms(b.get("datetime"))
+        vals = [_num(b.get(k)) for k in ("open", "high", "low", "close")]
+        if t is None or any(v is None or v <= 0 for v in vals):
+            continue
+        out.append({"t": t, "o": vals[0], "h": vals[1], "l": vals[2], "c": vals[3]})
+    return out
+
+
 # ---------------------------------------------------------------- parsing
 
 def _ms(v) -> datetime | None:
@@ -287,6 +316,12 @@ def _num(v) -> float | None:
     except (TypeError, ValueError):
         return None
     return None if f != f or f <= -999 else f
+
+
+def _vol(v) -> int | None:
+    """Schwab's totalVolume: today's traded contracts (0 before the first trade)."""
+    n = _num(v)
+    return int(n) if n is not None and n >= 0 else None
 
 
 def _settlement(ticker: str, root: str, raw: str | None) -> str | None:
@@ -352,7 +387,8 @@ def parse_chain(ticker: str, body: bytes, as_of: datetime, cal: TradingCalendar 
                                  type=occ.type, multiplier=int(_num(o.get("multiplier")) or 100),
                                  oi=int(oi) if oi is not None else None, oi_date=oi_date,
                                  oi_basis="reported" if oi is not None else None, oi_source="schwab",
-                                 bid=_num(o.get("bid")), ask=_num(o.get("ask")), quote_ts=qts)
+                                 bid=_num(o.get("bid")), ask=_num(o.get("ask")), quote_ts=qts,
+                                 volume=_vol(o.get("totalVolume")))
                     # Same IV policy as the OPRA path: solve from the mid; Schwab's own IV only when the mid is not
                     # usable (it reports volatility x 100, and -999 when it has none).
                     _solve_from_mid(c, price, t_ref, cal)

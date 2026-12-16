@@ -1,0 +1,29 @@
+.heat-panel { display: flex; flex-direction: column; gap: 8px; }
+.heat-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; font-size: 12px; }
+.heat-key { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
+.heat-key i { display: inline-block; width: 14px; height: 2px; }
+.heat-key i.cw { background: #2fe6ff; }
+.heat-key i.pw { background: #ff8ae2; }
+.heat-key i.fl { background: repeating-linear-gradient(90deg, #c9a25e 0 4px, transparent 4px 7px); }
+.heat-canvas { position: relative; width: 100%; }
+.heat-canvas canvas { display: block; }
+.heat-tip { position: absolute; pointer-events: none; background: #0d0a14; border: 1px solid var(--line-2, #2a2235); color: #fff; font: 11px "JetBrains Mono", ui-monospace, monospace; padding: 4px 6px; white-space: nowrap; z-index: 2; }
+.heat-empty { display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: 13px; border: 1px dashed var(--line-2, #2a2235); }
+.heat-sub { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 8px; font-size: 12px; }
+.heat-board { overflow: auto; }
+.heat-board table { border-collapse: separate; border-spacing: 0; font: 11px "JetBrains Mono", ui-monospace, monospace; width: 100%; }
+.heat-board th { position: sticky; top: 0; background: #0d0a14; color: var(--muted); font-weight: 500; padding: 4px 6px; text-align: right; border-bottom: 1px solid var(--line-2, #2a2235); z-index: 1; box-shadow: 0 -3px 0 #0d0a14; }
+.heat-board th small { display: block; color: var(--muted-2, #5c5966); font-size: 10px; }
+.heat-board th.k, .heat-board td.k { text-align: left; position: sticky; left: 0; background: #000; z-index: 1; white-space: nowrap; width: 1%; }
+.heat-board th.k, .heat-board td.k { padding-right: 18px; }
+.heat-board th.k { z-index: 2; background: #0d0a14; }
+.heat-board td { padding: 3px 6px; text-align: right; color: #e8e6ee; border-bottom: 1px solid #130f19; white-space: nowrap; }
+.heat-board td.net { border-left: 1px solid var(--line-2, #2a2235); font-weight: 600; }
+.heat-board td.max { outline: 2px solid #fff; outline-offset: -2px; }
+.heat-board tr.spot td { border-top: 1px dashed rgba(255, 255, 255, 0.6); }
+.hb-lbl { margin-left: 6px; font-size: 9.5px; font-weight: 700; padding: 0 4px; }
+.hb-lbl.cw { background: #2fe6ff; color: #000; }
+.hb-lbl.pw { background: #ff8ae2; color: #000; }
+.hb-lbl.sp { background: #fff; color: #000; }
+.chart-notes p.warn { color: var(--amber, #c9a25e); }
+.view-tabs { margin-bottom: 8px; }

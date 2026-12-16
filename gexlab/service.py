@@ -1,5 +1,6 @@
 """Chain fetching, caching and map assembly shared by the API and the recorder."""
 from __future__ import annotations
+import dataclasses
 import math
 
 import json
@@ -11,7 +12,7 @@ from pathlib import Path
 import logging
 
 from gexlab import config, magnitude, store
-from gexlab import straddle
+from gexlab import heatmap, straddle
 from gexlab.engine import dex as DX
 from gexlab.engine import gex as G
 from gexlab.engine import voldrift as VD
@@ -192,6 +193,7 @@ def cached_chain(ticker: str) -> tuple[Chain, _Entry, bool]:
                 _CHAINS[ticker] = e
                 if not config.is_demo():
                     _log_levels(ticker, ch)
+                    heatmap.observe(ch)
             except SourceError as ex:
                 if e is None:
                     raise
@@ -296,7 +298,19 @@ def _signed(v: float, signed: bool) -> float:
 
 # ---------------------------------------------------------------- map
 
-def build_map(ticker: str, expiries: list[str] | None, signed: bool) -> dict:
+def with_volume(contracts: list[Contract], spot: float) -> list[Contract]:
+    """Copies whose positions are open interest plus today's volume (the positions switch). Display only: the chain,
+    captures, studies, guidance and alerts stay on open interest. Volume has no side and counts closing trades too."""
+    out = []
+    for c in contracts:
+        if c.valid and c.volume and c.gamma is not None:
+            n = (c.oi or 0) + c.volume
+            c = dataclasses.replace(c, oi=n, gex=G.contract_gex(c.gamma, n, c.multiplier, spot, G.sign_of(c.type)))
+        out.append(c)
+    return out
+
+
+def build_map(ticker: str, expiries: list[str] | None, signed: bool, positions: str = "oi") -> dict:
     ticker = ticker.upper()
     chain, slot, stale = cached_chain(ticker)
     cal = get_calendar()
@@ -310,11 +324,20 @@ def build_map(ticker: str, expiries: list[str] | None, signed: bool) -> dict:
     eligible, valid, pct = cov.eligible, cov.valid, cov.pct
     quotes = quote_state(sel, cov)
 
-    key = (ticker, slot.fetched, tuple(sorted(exp_set)) if exp_set else None)
+    # Positions: exposure below reads `pos` (open interest, or open interest plus today's volume); coverage, quotes and
+    # the open interest counts always read `sel`.
+    has_vol = any(c.volume for c in sel if c.valid)
+    used = positions
+    if positions == "oi_vol" and (not has_vol or heatmap.before_open(cal, now)):
+        used = "oi"                                        # a source may still carry the last session's volume
+        has_vol = False
+    pos = with_volume(sel, spot) if used == "oi_vol" else sel
+
+    key = (ticker, slot.fetched, tuple(sorted(exp_set)) if exp_set else None, used)
     cached = _LEVEL_CACHE.get(key)
     if cached is None:
-        lv, _, _ = G.compute_levels(ticker, sel, spot)
-        prof = G.profile_curve(sel, spot)
+        lv, _, _ = G.compute_levels(ticker, pos, spot)
+        prof = G.profile_curve(pos, spot)
         cached = (lv, prof)
         if len(_LEVEL_CACHE) > 64:
             _LEVEL_CACHE.clear()
@@ -322,9 +345,12 @@ def build_map(ticker: str, expiries: list[str] | None, signed: bool) -> dict:
     lv, prof = cached
 
     lo, hi = spot * (1 - config.DISPLAY_STRIKE_BAND), spot * (1 + config.DISPLAY_STRIKE_BAND)
-    rows = G.strike_rows(sel, lo, hi)
+    rows = G.strike_rows(pos, lo, hi)
+    oi_rows = {r["strike"]: r for r in G.strike_rows(sel, lo, hi)} if pos is not sel else None
     strikes = []
     for r in rows:
+        if oi_rows is not None:                            # the open interest shown stays the real count
+            r = {**r, "call_oi": oi_rows[r["strike"]]["call_oi"], "put_oi": oi_rows[r["strike"]]["put_oi"]}
         cg, pg = r["call_gex"], _signed(r["put_gex"], signed)
         strikes.append({"strike": r["strike"], "call_gex": cg, "put_gex": pg, "net_gex": cg + pg,
                         "call_oi": r["call_oi"], "put_oi": r["put_oi"]})
@@ -332,6 +358,10 @@ def build_map(ticker: str, expiries: list[str] | None, signed: bool) -> dict:
     by_exp: dict[date, list[Contract]] = {}
     for c in sel:
         by_exp.setdefault(c.expiry, []).append(c)
+    net_exp: dict[date, float] = {}
+    for c in pos:
+        if c.valid:
+            net_exp[c.expiry] = net_exp.get(c.expiry, 0.0) + _signed(c.gex, signed)
     by_expiry = []
     for d in sorted(by_exp):
         cs = by_exp[d]
@@ -340,10 +370,10 @@ def build_map(ticker: str, expiries: list[str] | None, signed: bool) -> dict:
         # to coverage.eligible / coverage.valid. net_gex still sums every valid contract, like totals.
         by_expiry.append({"expiry": d.isoformat(), "contracts": cv.eligible, "valid": cv.valid,
                           "valid_pct": cv.pct,
-                          "net_gex": sum(_signed(c.gex, signed) for c in cs if c.valid)})
+                          "net_gex": net_exp.get(d, 0.0)})
 
-    call_tot = sum(c.gex for c in sel if c.valid and c.type == "call")
-    put_tot = sum(c.gex for c in sel if c.valid and c.type == "put")
+    call_tot = sum(c.gex for c in pos if c.valid and c.type == "call")
+    put_tot = sum(c.gex for c in pos if c.valid and c.type == "put")
     put_tot_out = _signed(put_tot, signed)
     live, lead_lv, lead_spot = None, lv, spot
 
@@ -401,8 +431,13 @@ def build_map(ticker: str, expiries: list[str] | None, signed: bool) -> dict:
     if slot.error and stale:
         warnings.append("Last refresh failed; showing the previous successful chain.")
 
+    mag = _magnitude(ticker, chain, call_tot, put_tot, spot, cal, now)
+    if mag is not None and used == "oi_vol":
+        mag = {**mag, "percentile": None, "percentile_note": "not shown with volume: those sessions were recorded on open interest"}
+
     out = {
         "ticker": ticker,
+        "positions": positions, "positions_used": used, "volume_available": has_vol,
         "as_of": iso_z(chain.as_of),
         "model_version": config.MODEL_VERSION,
         "spot": {"price": spot, "ts": iso_z(chain.spot.ts), "source": chain.spot.source,
@@ -430,8 +465,8 @@ def build_map(ticker: str, expiries: list[str] | None, signed: bool) -> dict:
         "by_expiry": by_expiry,
         "totals": {"call_gex": call_tot, "put_gex": put_tot_out,
                    "net_gex": call_tot + put_tot_out},
-        "magnitude": _magnitude(ticker, chain, call_tot, put_tot, spot, cal, now),
-        "dex": _dex(sel, spot, chain, quotes["usable"]),
+        "magnitude": mag,
+        "dex": _dex(pos, spot, chain, quotes["usable"]),
         "vol_drift": _vol_drift(ticker, chain, cal, now, market_open, lv.regime if quotes["usable"] else None),
         "straddle_move": straddle.payload(ticker, chain, cal, now, stale=stale),
         "quotes": quotes,
