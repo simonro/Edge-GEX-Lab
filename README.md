@@ -337,7 +337,9 @@ untested, and always signed (calls positive, puts negative).
 - **Session**: strikes down, the day's minutes across, candles on top, with the path of each wall and the flip.
   Each minute has its own color scale, so compare strikes within a minute, not brightness between two times.
 - **Profiles**: candles beside the GEX and charm bars. A white circle, yellow square and orange triangle mark
-  where each bar was 15, 30 and 60 minutes ago.
+  where each bar was 15, 30 and 60 minutes ago. After the close, Profiles and the Price pane stay on the last
+  minute the lab saw live, so the bars and the marks come from the same data. Before the next open they show the
+  latest chain without marks, since the saved minutes belong to the last session.
 - **Price pane**: candles on the same price scale as the GEX bars.
 
 **Open interest or OI + today's volume.** The switch changes the Map and all four views. Open interest is fixed

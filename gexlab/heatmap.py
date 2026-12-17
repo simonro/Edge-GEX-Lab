@@ -588,7 +588,7 @@ def build(ticker: str, view: str, positions: str, expiries: list[str] | None, ra
         raise ValueError("positions must be oi or oi_vol")
     chain, slot, stale = service.cached_chain(ticker)
     cal = service.get_calendar()
-    now = chain.as_of if config.is_demo() else datetime.now(UTC)
+    now = chain.as_of if config.is_demo() else _clock()
     spot = chain.spot.price
     book = Book.from_contracts(chain.contracts, cal)
     at_s = chain.valuation.timestamp()
@@ -608,11 +608,32 @@ def build(ticker: str, view: str, positions: str, expiries: list[str] | None, ra
     if view == "board":
         out.update(_board(book, spot, at_s, positions, range_pct, exp_set, grid))
         return out
-    sel = book.only(exp_set)
     cd = candles(ticker, chain, cal, now)
     out["candles"] = {"bars": _bars_out(cd["bars"]), "source": cd["source"], "label": cd["label"],
                       "reason": cd.get("reason"), "open": iso_z(cd["open"]) if cd.get("open") else None,
                       "close": iso_z(cd["close"]) if cd.get("close") else None}
+    day = cd.get("day") or ny_today(now)
+    model = config.is_demo() or day == ny_today(chain.valuation)
+    cols = session_columns(ticker, day, cd["bars"], book, spot, (ticker, slot.fetched), model)
+    past = cols
+    other_day = not config.is_demo() and day != ny_today(now)
+    frozen = None if other_day else after_close_column(cols, cd.get("close"), now)
+    if other_day:
+        # Before the next open, or on a weekend or holiday, the chain is a new day's (fresh open interest) while the
+        # saved minutes belong to the last session: show the chain and leave the old session's marks out.
+        past = []
+        out["marks_other_session"] = True
+    elif frozen is not None:
+        # After the close the fresh chain can disagree with the session (2026-12-17: Schwab's after hours open
+        # interest flipped 7,000 negative while every saved minute showed it positive). The bars, levels and
+        # marks then all come from the last minute the lab saw live, so they compare the same data.
+        i, col = frozen
+        past = cols[:i + 1]
+        book, spot, at_s = col.book, col.spot, col.at_s
+        grid = G.sweep_grid(ticker, spot)
+        out["spot"] = spot
+        out["now_from"] = {"t": iso_z(col.t), "reason": "after the close"}
+    sel = book.only(exp_set)
     strikes = _strikes(sel, spot, range_pct)
     out["strikes"] = strikes
     g_now, ch_now = values(sel, spot, at_s, positions)
@@ -622,15 +643,27 @@ def build(ticker: str, view: str, positions: str, expiries: list[str] | None, ra
                      "flip": flip_of(sel, spot, at_s, positions, grid=grid)}
     out["now"] = {"gex": _round(net_now), "charm": _round(per_strike(sel, ch_now, strikes))}
     if view == "pane" or view == "profiles" or view == "session":
-        day = cd.get("day") or ny_today(now)
-        model = config.is_demo() or day == ny_today(chain.valuation)
         out["modeled_allowed"] = model
-        cols = session_columns(ticker, day, cd["bars"], book, spot, (ticker, slot.fetched), model)
         if view == "session":
             out.update(_session(cols, exp_set, positions, strikes))
         else:
-            out["ago"], out["ago_no_volume"] = _ago(cols, exp_set, positions, strikes, view == "profiles")
+            out["ago"], out["ago_no_volume"] = _ago(past, exp_set, positions, strikes, view == "profiles")
     return out
+
+
+def after_close_column(cols: list[Column], close: datetime | None, now: datetime) -> tuple[int, Column] | None:
+    """(index, column) of the last live minute when the session is over, else None. Demo mode and a session the
+    lab never saw live keep the current chain."""
+    if config.is_demo() or close is None or now < close:
+        return None
+    for i in range(len(cols) - 1, -1, -1):
+        if cols[i].kind == "live":
+            return i, cols[i]
+    return None
+
+
+def _clock() -> datetime:
+    return datetime.now(UTC)
 
 
 def before_open(cal: TradingCalendar | None, now: datetime) -> bool:

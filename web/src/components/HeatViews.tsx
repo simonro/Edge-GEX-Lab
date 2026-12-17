@@ -5,6 +5,7 @@ import type { HeatCandle, HeatMap, HeatPositions, HeatView } from "../api/types"
 import { gex, nyTime, strike as fmtStrike } from "../lib/format";
 
 const isoNy = new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit" });
+const nyClock = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hour: "numeric", minute: "2-digit" });
 import { futPx, toFut, type FutConv } from "../lib/futures";
 import { useAsync, useMeasure } from "../lib/hooks";
 import "./HeatViews.css";
@@ -959,6 +960,16 @@ export function HeatPanel({ ticker, view, positions, setPositions, expiries, ran
             {view === "profiles"
               ? "Marks: where each bar ended 15 (white circle), 30 (yellow square) and 60 (orange triangle) minutes ago; left out where the bar is next to nothing, now and then. Charm: how much the dealers' delta changes per hour with price unchanged (calendar time, a same-day option counts at least 30 minutes left); their hedge trade is the opposite sign."
               : "Background shade: net GEX at each strike now. White ticks on the bars: 15 minutes ago."}
+          </p>
+        )}
+        {view !== "board" && d?.now_from && (
+          <p>
+            <b>After the close:</b> {view === "session" ? "the wall and flip labels show" : view === "profiles" ? "the bars, levels and marks show" : "the bars, levels and ticks show"} {nyClock.format(new Date(d.now_from.t))} ET, the last minute the lab saw live. A chain fetched after the close can differ (expired contracts gone, after hours open interest), so the view stays on the session.
+          </p>
+        )}
+        {(view === "profiles" || view === "pane") && d?.marks_other_session && (
+          <p>
+            <b>Before today's session:</b> the bars use the latest chain. The minutes the lab saved belong to the last session, so the {view === "profiles" ? "15, 30 and 60 minute marks" : "15 minute ticks"} return once today's session is on screen.
           </p>
         )}
         {(view === "profiles" || view === "pane") && !!d?.ago_no_volume?.length && (

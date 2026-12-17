@@ -790,6 +790,10 @@ export interface HeatMap {
   ago?: Record<string, HeatSnapshot | null>;
   /** with volume on: the minutes ago left out because the lab has no volume saved from then */
   ago_no_volume?: number[];
+  /** after the close: the bars, levels and marks come from this saved live minute, not the fresh chain */
+  now_from?: { t: string; reason: string };
+  /** before today's session: the bars use the latest chain and the saved minutes belong to the last session */
+  marks_other_session?: boolean;
   session?: {
     times: string[];
     kind: ("live" | "held" | "modeled")[];
