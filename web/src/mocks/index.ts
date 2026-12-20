@@ -972,6 +972,7 @@ const MOCK_SOURCES: DataSources = {
   sources: [
     { id: "alpaca", name: "Alpaca", required: true, state: "demo", tickers: ["SPY", "QQQ", "stocks", "SPX"], delay: "checked on first use", detail: DEMO_DETAIL, setup: "Free Alpaca account: put APCA_API_KEY_ID and APCA_API_SECRET_KEY in .env." },
     { id: "schwab", name: "Schwab", required: false, state: "demo", tickers: ["NDX", "SPX"], delay: "real time", detail: DEMO_DETAIL, setup: "Optional, needs a Schwab brokerage account and a developer app.", hours_left: null, last_error: null },
+    { id: "webull", name: "Webull", required: false, state: "demo", tickers: ["SPY", "QQQ"], delay: "real time", detail: DEMO_DETAIL, setup: "Optional, needs a Webull developer app: put WEBULL_APP_KEY and WEBULL_APP_SECRET in .env." },
     { id: "cboe", name: "Cboe", required: false, state: "demo", tickers: ["NDX"], delay: "about 15 min", detail: DEMO_DETAIL, setup: "No setup." },
     { id: "occ", name: "OCC", required: false, state: "demo", tickers: ["open interest"], delay: "prior session", detail: DEMO_DETAIL, setup: "No setup." },
   ],

@@ -47,6 +47,17 @@ def _no_schwab(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _no_webull(monkeypatch, tmp_path):
+    """Tests never see your Webull keys: they come only from what a test sets, and the shared .env path is empty."""
+    from gexlab.sources import webull
+    for k in ("WEBULL_APP_KEY", "WEBULL_APP_SECRET", "WEBULL_ENV_FILE"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(webull, "PROJECT_ENV", tmp_path / "no_project.env")
+    monkeypatch.setattr(webull, "_FAILS", {})
+    monkeypatch.setattr(webull, "_STATE", {"last_error": None, "last_ok": None})
+
+
+@pytest.fixture(autouse=True)
 def _index_source(request, monkeypatch):
     """Most tests were written when SPX came from Cboe and test that path with SPX payloads. They keep it.
     Tests marked `alpaca_index` run with SPX on Alpaca (config.ALPACA_INDEX, the default since 2026-11-20)."""

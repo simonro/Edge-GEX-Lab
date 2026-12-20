@@ -10,11 +10,12 @@ export const openSources = () => window.dispatchEvent(new Event(OPEN_SOURCES_EVE
 // Fired after the user picks a source, with the ticker in detail, so an open map refreshes at once.
 export const SOURCE_CHANGED_EVENT = "gexlab:source-changed";
 
-const CHOICE_LABEL: Record<string, string> = { auto: "Auto", schwab: "Schwab", alpaca: "Alpaca", cboe: "Cboe" };
+const CHOICE_LABEL: Record<string, string> = { auto: "Auto", schwab: "Schwab", alpaca: "Alpaca", cboe: "Cboe", webull: "Webull" };
 const CHOICE_TITLE: Record<string, string> = {
   auto: "Schwab while it is connected, otherwise Alpaca",
   schwab: "Always Schwab; falls back to Alpaca, with a note on the map, if Schwab cannot serve",
   alpaca: "Always Alpaca, even with Schwab connected",
+  webull: "Always Webull; falls back to Alpaca, with a note on the map, if Webull cannot serve",
 };
 
 function SourcePicker({ ticker, data, onChange }: { ticker: string; data: Sources; onChange: (d: Sources) => void }) {
@@ -70,7 +71,7 @@ const TONE: Record<string, "ok" | "warn" | "off"> = {
   cooling: "warn",
 };
 
-const SOURCE_NAME: Record<string, string> = { alpaca: "Alpaca", schwab: "Schwab", cboe: "Cboe", occ: "OCC", demo: "Demo" };
+const SOURCE_NAME: Record<string, string> = { alpaca: "Alpaca", schwab: "Schwab", webull: "Webull", cboe: "Cboe", occ: "OCC", demo: "Demo" };
 
 function hoursText(h: number | null | undefined): string | null {
   if (h == null) return null;

@@ -87,6 +87,8 @@ function oiSourceText(m: GexMap): string {
     if (o.basis === "matches_alpaca") return `${head} OCC's numbers match Alpaca's, so they carry Alpaca's date${alp ? ` (${alp})` : ""}.`;
     return `${head} OCC prints no OI date; its numbers differ from Alpaca's${alp ? ` (dated ${alp})` : ""}, so it is read as the newer file and dated the most recent completed session before the download's day.`;
   }
+  if (o.kind === "webull" && m.feed.kind === "webull")
+    return `${o.label}. The whole chain comes from Webull's option snapshots: quotes, spot, IV and open interest. Webull prints no OI date; open interest changes once a day, so it is dated the session before today.`;
   if (o.kind === "cboe" && m.feed.kind === "cboe_delayed")
     return `${o.label}. The whole chain comes from Cboe's delayed payload, which does not publish an OI date; it is shown as the session before the payload's day.`;
   if (o.kind === "cboe") {

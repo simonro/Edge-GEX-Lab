@@ -19,7 +19,7 @@ from gexlab.engine import voldrift as VD
 from gexlab.engine.calendar import (NY, UTC, TradingCalendar, expiry_kind, iso_z, ny_today,
                                     settlement_dt, utc_now, valuation_label)
 from gexlab.models import Chain, Contract, Spot
-from gexlab.sources import cboe, occ, schwab
+from gexlab.sources import cboe, occ, schwab, webull
 from gexlab.sources.alpaca import FEED_STATE, AlpacaSource, load_credentials
 from gexlab.sources.base import SourceError, limiter
 
@@ -137,13 +137,25 @@ def fetch_chain(ticker: str, priority: str = "low", now: datetime | None = None,
         recorder = priority == "high"      # the recorder keeps its budget but ignores the dashboard cooldown
         ch, fell_back = None, None
         # Optional Schwab source: the live map only. The recorder and the studies keep their own sources.
-        use, fell_back = _use_schwab(ticker) if not recorder and not strict else (False, None)
+        use, fell_why = _use_schwab(ticker) if not recorder and not strict else (False, None)
+        if fell_why:
+            fell_back = ("Schwab", fell_why)
         if use:
             try:
                 ch = schwab.fetch_chain(ticker, now, cal)
             except SourceError as e:
-                fell_back = str(e)
+                fell_back = ("Schwab", str(e))
                 log.warning("Schwab chain for %s failed, using the fallback source: %s", ticker, e)
+        if ch is None and not recorder and not strict:
+            use_wb, wb_fell_back = _use_webull(ticker)
+            if use_wb:
+                try:
+                    ch = webull.fetch_chain(ticker, now, cal)
+                except SourceError as e:
+                    wb_fell_back = str(e)
+                    log.warning("Webull chain for %s failed, using the fallback source: %s", ticker, e)
+            if ch is None and wb_fell_back and not fell_back:
+                fell_back = ("Webull", wb_fell_back)
         if ch is not None:
             pass
         elif ticker in config.CBOE_TICKERS:
@@ -159,7 +171,8 @@ def fetch_chain(ticker: str, priority: str = "low", now: datetime | None = None,
                 overlay = None
             ch = src.fetch_chain(ticker, now, cal, strict=strict, oi_overlay=overlay)
         if fell_back:
-            ch.warnings.insert(0, f"Schwab is unavailable ({fell_back}), so this map uses the fallback source.")
+            ch.warnings.insert(0, f"{fell_back[0]} is unavailable ({fell_back[1]}), so this map uses the fallback "
+                                  "source.")
     ch.contracts = G.finalize(ch.contracts, ch.spot.price, ch.valuation, cal)   # T from the valuation clock
     return ch
 
@@ -683,10 +696,12 @@ def vol_drift(ticker: str, chain: Chain, cal: TradingCalendar, now: datetime, ma
                       "k_lo": res.k_lo, "k_hi": res.k_hi, "iv_lo_pct": round(res.iv_lo * 100, 2),
                       "iv_hi_pct": round(res.iv_hi * 100, 2), "usable": res.usable}
 
-    # A Schwab chain is compared only with Schwab readings: the recorder never uses Schwab, and an IV from one
-    # vendor's quotes against another's would read as drift that is only a source change.
-    schwab_feed = chain.feed == "schwab"
-    key = (ticker, day.isoformat(), expiry.isoformat(), st) + (("schwab",) if schwab_feed else ())
+    # A chain from a vendor of its own (Schwab, Webull) is compared only with that vendor's readings: the recorder
+    # never uses them, and an IV from one vendor's quotes against another's would read as drift that is only a
+    # source change.
+    vendor_feed = chain.feed if chain.feed in ("schwab", "webull") else None
+    schwab_feed = vendor_feed is not None
+    key = (ticker, day.isoformat(), expiry.isoformat(), st) + ((vendor_feed,) if vendor_feed else ())
     ref = None
     if config.is_demo():
         ref = demo_vol_reference(ticker, expiry, st)
@@ -900,6 +915,9 @@ SOURCE_SETUP = {
     "schwab": "Optional, needs a Schwab brokerage account: create an app at developer.schwab.com (Market Data "
               "Production, callback https://127.0.0.1), wait for Ready For Use, put SCHWAB_APP_KEY and "
               "SCHWAB_APP_SECRET in .env, restart, then Sign in to Schwab here. The sign-in lasts 7 days.",
+    "webull": "Optional, needs Webull API access: apply for an App Key and App Secret at developer.webull.com "
+              "(OpenAPI Management > App Management), put WEBULL_APP_KEY and WEBULL_APP_SECRET in .env, restart. "
+              "Option snapshots need a market-data entitlement on the key.",
     "cboe": "No setup. Cboe's free delayed quotes, used for an index only when no other source has it.",
     "occ": "No setup. The clearing house's own open interest file, downloaded once a day.",
 }
@@ -908,9 +926,11 @@ SOURCE_SETUP = {
 def source_choices(ticker: str) -> list[str]:
     """Live map sources a user may pick between for a ticker (besides "auto"). Only tickers with two working sources:
     SPX (Schwab or Alpaca). NDX has only Schwab since Cboe's block; SPY, QQQ and stocks only Alpaca."""
-    out = [s for s, ok in (("schwab", ticker in config.SCHWAB_TICKERS), ("alpaca", ticker in config.ALPACA_INDEX))
-           if ok]
-    return out if len(out) > 1 else []
+    out = [s for s, ok in (("schwab", ticker in config.SCHWAB_TICKERS), ("alpaca", ticker in config.ALPACA_INDEX),
+                           ("webull", ticker in config.WEBULL_TICKERS)) if ok]
+    if "webull" in out and not webull.connected():
+        out.remove("webull")            # offered only when Webull keys are set: a choice must be usable
+    return out if len(out) > 1 or out == ["webull"] else []
 
 
 def _read_prefs() -> dict:
@@ -966,6 +986,23 @@ def _use_schwab(ticker: str) -> tuple[bool, str | None]:
     return True, None
 
 
+def _use_webull(ticker: str) -> tuple[bool, str | None]:
+    """(use Webull now, why not). Webull serves the tickers in WEBULL_TICKERS (ETFs and stocks) when keys are set
+    and the user has not picked another source for that ticker."""
+    if ticker not in config.WEBULL_TICKERS:
+        return False, None
+    pref = source_pref(ticker)
+    if pref in ("alpaca", "schwab"):
+        return False, None
+    if not webull.connected():
+        if pref == "webull":
+            return False, f"Webull is chosen for {ticker} but not available: {webull.status()['detail']}"
+        return False, None
+    if webull.cooling_down(ticker):
+        return False, webull.last_error(ticker) or "Webull is cooling down after a failure"
+    return True, None
+
+
 def _active_source(ticker: str, schwab_on: bool) -> str | None:
     """Which source the live map uses for a pinned ticker right now (None: nothing can serve it)."""
     if config.is_demo():
@@ -973,6 +1010,9 @@ def _active_source(ticker: str, schwab_on: bool) -> str | None:
     if (schwab_on and ticker in config.SCHWAB_TICKERS and source_pref(ticker) != "alpaca"
             and not schwab.cooling_down(ticker)):
         return "schwab"
+    if (ticker in config.WEBULL_TICKERS and source_pref(ticker) not in ("alpaca", "schwab")
+            and webull.connected() and not webull.cooling_down(ticker)):
+        return "webull"
     if ticker in config.CBOE_TICKERS:
         return "cboe"
     return "alpaca" if load_credentials() is not None else None
@@ -982,6 +1022,7 @@ def data_sources() -> dict:
     """Every data source, its state, what it powers and how to connect it. Never calls a vendor."""
     demo = config.is_demo()
     sch = schwab.status()
+    wb = webull.status()
     schwab_on = sch["state"] in ("connected", "expiring", "error")    # signed in; "error" = one ticker cooling down
     alpaca_keys = load_credentials() is not None
     opts = FEED_STATE["options"]
@@ -995,6 +1036,9 @@ def data_sources() -> dict:
         {"id": "schwab", "name": "Schwab", "required": False, "state": sch["state"], "tickers": sch["tickers"],
          "delay": "real time", "hours_left": sch["hours_left"], "detail": sch["detail"],
          "last_error": sch["last_error"]},
+        {"id": "webull", "name": "Webull", "required": False, "state": wb["state"], "tickers": wb["tickers"],
+         "delay": "real time (with a market-data entitlement)", "detail": wb["detail"],
+         "last_error": wb["last_error"]},
         {"id": "cboe", "name": "Cboe", "required": False,
          "state": "cooling" if any(cboe.cooling_down(t) for t in config.CBOE_TICKERS) else
          ("standby" if config.CBOE_TICKERS else "unused"),
@@ -1005,8 +1049,9 @@ def data_sources() -> dict:
                    "Cboe has refused automated reads since Nov 20, 2026, so an index that only Cboe serves may not "
                    "load." if config.CBOE_TICKERS else "Not used: every index has another source."},
         {"id": "occ", "name": "OCC", "required": False, "state": "connected", "tickers": ["open interest"],
-         "delay": "prior session", "detail": "Open interest for Alpaca chains (Schwab chains carry their own, "
-                                             "which matched OCC on every contract when tested)."},
+         "delay": "prior session", "detail": "Open interest for Alpaca chains (Schwab and Webull chains carry "
+                                             "their own, which matched OCC on every contract when Schwab was "
+                                             "tested)."},
     ]
     for r in rows:
         r["setup"] = SOURCE_SETUP[r["id"]]

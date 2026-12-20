@@ -82,6 +82,7 @@ FEED_LABELS = {
     "indicative": "Indicative quotes, modified; trades delayed 15m",
     "cboe_delayed": "Cboe delayed quotes (about 15 min)",
     "schwab": "Schwab real-time quotes, refreshed 60s",
+    "webull": "Webull OpenAPI quotes",
     "demo": "Synthetic fixture",
 }                                # SPEC: labels exactly as written.
 FEED_REDETECT_S = 3600           # Re-test OPRA entitlement hourly so an upgraded plan is picked up without a restart.
@@ -172,6 +173,22 @@ SCHWAB_WARN_HOURS = 48           # The Data sources badge turns amber when less 
 SCHWAB_TIMEOUT_S = 15            # A full window took 3.4 s; 15 s fails a sick call without stalling the map.
 SCHWAB_FAIL_COOLDOWN_S = 60      # After a Schwab failure, the map uses the fallback source for this long, doubling on
 SCHWAB_FAIL_COOLDOWN_MAX_S = 900  # each failure in a row up to 15 min, so a Schwab outage does not stall every refresh.
+
+# ---------------------------------------------------------------- Webull (optional, live map only)
+# Option snapshots and the underlying level straight from Webull's OpenAPI, keyed by an App Key / App Secret from
+# developer.webull.com (OpenAPI Management > App Management). Optional: without keys nothing changes. The recorder
+# and the studies never use it. Host and version are the server-to-server values; the map only sends GETs.
+WEBULL_API_BASE = "https://api.webull.com"
+WEBULL_API_VERSION = "v3"
+WEBULL_TICKERS = {t.strip().upper() for t in os.getenv("GEXLAB_WEBULL_TICKERS", "SPY,QQQ,IWM").split(",")
+                  if t.strip()}
+                                 # Tickers the live map may take from Webull when keys are set. ETFs and stocks only:
+                                 # Webull publishes no index level (SPX, NDX stay on Alpaca parity or Schwab). IWM
+                                 # is the Russell 2000 ETF, the third liquid index ETF after SPY and QQQ.
+WEBULL_DISABLED = os.getenv("GEXLAB_WEBULL", "1").strip() == "0"    # GEXLAB_WEBULL=0 turns the source off.
+WEBULL_TIMEOUT_S = 15            # A chunked snapshot fetch takes a few seconds; 15 s fails a sick call fast.
+WEBULL_FAIL_COOLDOWN_S = 60      # After a Webull failure the map uses the fallback source for this long, doubling
+WEBULL_FAIL_COOLDOWN_MAX_S = 900  # on each failure in a row up to 15 min, so a Webull outage never stalls a refresh.
 
 SOURCE_PREFS_FILE = ROOT / "data" / "source_prefs.json"  # The Data sources picker's saved choice per ticker (SPX:
                                  # auto, schwab or alpaca). Live map and Futures view only; never the recorder.
