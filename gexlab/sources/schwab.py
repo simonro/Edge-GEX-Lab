@@ -1,7 +1,8 @@
 """Schwab option chains (optional source for the live map), built on schwabdev (https://github.com/tylerebowers/Schwabdev, MIT).
 
-What it adds: real-time SPX and NDX chains (quotes, IV and open interest) for anyone with a Schwab brokerage account
-and a Schwab developer app. Without keys and a sign-in nothing changes: the map keeps its Alpaca and Cboe sources.
+What it adds: real-time option chains (quotes, IV and open interest) for SPX, NDX, SPY, QQQ and any optionable stock,
+for anyone with a Schwab brokerage account and a Schwab developer app. Without keys and a sign-in nothing changes:
+the map keeps its Alpaca and Cboe sources.
 The recorder and the studies never call this module.
 
 Keys: SCHWAB_APP_KEY, SCHWAB_APP_SECRET and SCHWAB_CALLBACK_URL from the environment or this project's .env, else the
@@ -144,7 +145,8 @@ def hours_left(db: Path | None = None, now: datetime | None = None) -> float | N
 
 def status(now: datetime | None = None) -> dict:
     """State for the Data sources panel. Never calls Schwab."""
-    base = {"id": "schwab", "name": "Schwab", "tickers": sorted(config.SCHWAB_TICKERS), "hours_left": None,
+    tickers = ["SPX", "NDX", "SPY", "QQQ", "stocks"] if config.SCHWAB_ALL else sorted(config.SCHWAB_TICKERS)
+    base = {"id": "schwab", "name": "Schwab", "tickers": tickers, "hours_left": None,
             "last_error": _STATE["last_error"], "last_ok": _STATE["last_ok"]}
     if config.SCHWAB_DISABLED:
         return {**base, "state": "off", "detail": "Turned off (GEXLAB_SCHWAB=0)."}
@@ -153,13 +155,18 @@ def status(now: datetime | None = None) -> dict:
     creds = load_credentials()
     if creds is None:
         return {**base, "state": "no_keys",
-                "detail": "Optional. Add SCHWAB_APP_KEY and SCHWAB_APP_SECRET to .env to unlock real-time SPX and NDX."}
+                "detail": "Optional. Add SCHWAB_APP_KEY and SCHWAB_APP_SECRET to .env to unlock real-time option "
+                          "chains (SPX, NDX, SPY, QQQ and stocks)."}
     left = hours_left(tokens_path(creds), now=now)
     if left is None or left < config.SCHWAB_SAFETY_HOURS:
         return {**base, "hours_left": None if left is None else round(max(left, 0.0), 1), "state": "signed_out",
                 "detail": "Signed out: Schwab asks for a browser sign-in every 7 days."}
     state = "expiring" if left < config.SCHWAB_WARN_HOURS else "connected"
-    failing = [f"{s}: {str(last_error(s) or 'failed').rstrip('.')}" for s in sorted(dict(_FAILS)) if cooling_down(s)]
+    # Only the pinned tickers and the Futures view mark the whole source as failing: one typed stock Schwab cannot
+    # serve says so on its own map, not on the Data sources badge.
+    watched = {*config.PINNED_TICKERS, *(f"{t} FUTURES" for t in config.INDEX_TICKERS)}
+    failing = [f"{s}: {str(last_error(s) or 'failed').rstrip('.')}" for s in sorted(dict(_FAILS))
+               if s in watched and cooling_down(s)]
     if failing:
         state = "error"
     return {**base, "hours_left": round(left, 1), "state": state,
@@ -248,9 +255,10 @@ def reset_client() -> None:
 
 
 def market_symbol(ticker: str) -> str:
-    """Schwab spells indexes with a $ ($SPX, $NDX); a bare SPX returns 400 on /chains."""
+    """Schwab spells indexes with a $ ($SPX, $NDX); a bare SPX returns 400 on /chains. Class shares take a slash:
+    BRK.B is BRK/B there (BRK.B answers 400, checked 2026-12-21)."""
     t = ticker.upper()
-    return f"${t}" if t in config.INDEX_TICKERS else t
+    return f"${t}" if t in config.INDEX_TICKERS else t.replace(".", "/")
 
 
 def fetch_raw(ticker: str, as_of: datetime, dates: tuple | None = None) -> bytes:
@@ -269,6 +277,13 @@ def fetch_raw(ticker: str, as_of: datetime, dates: tuple | None = None) -> bytes
     if r.status_code != 200:
         raise SourceError(f"Schwab answered {r.status_code}", status=r.status_code)
     return r.content
+
+
+def _creds_or_raise() -> SchwabCreds:
+    creds = load_credentials()
+    if creds is None:
+        raise AuthRequired("Schwab keys are not set")
+    return creds
 
 
 def minute_bars(ticker: str, day) -> list[dict]:
@@ -330,12 +345,15 @@ def _settlement(ticker: str, root: str, raw: str | None) -> str | None:
     roots = config.CBOE_ROOTS.get(ticker)
     if roots is not None:
         return roots.get(root)
-    if root != ticker:
+    if root != ticker.replace(".", "").replace("/", ""):   # BRK.B's options trade under the root BRKB
         return None                              # adjusted or non-standard roots are skipped
     return "AM" if raw == "A" else "PM"
 
 
-def parse_chain(ticker: str, body: bytes, as_of: datetime, cal: TradingCalendar | None) -> Chain:
+def parse_chain(ticker: str, body: bytes, as_of: datetime, cal: TradingCalendar | None,
+                close_price: float | None = None) -> Chain:
+    """close_price: the regular-session close of an ETF or stock while the market is closed (fetch_chain reads it from
+    the minute bars). Schwab's last there can be an after-hours print, which the closed-market spot rule excludes."""
     from gexlab.sources.cboe import _fmt_day, _solve_from_mid, infer_oi_date
 
     ticker = ticker.upper()
@@ -357,8 +375,14 @@ def parse_chain(ticker: str, body: bytes, as_of: datetime, cal: TradingCalendar 
             close = cal.last_close(as_of)
         except ValueError:
             close = None
-        if close is not None and ticker in config.INDEX_TICKERS:
-            spot = Spot(price, close, "schwab", basis="regular_close")   # indexes have no extended hours
+        if ticker in config.INDEX_TICKERS:
+            if close is not None:
+                spot = Spot(price, close, "schwab", basis="regular_close")   # indexes have no extended hours
+        elif close is not None and close_price is not None and close_price > 0:
+            price = close_price                  # never an after-hours print (the Alpaca path's rule too)
+            spot = Spot(price, close, "schwab", basis="regular_close")
+        else:
+            raise SourceError(f"No regular-session close for {ticker} from Schwab while the market is closed")
     today = ny_today(as_of)
     last = today + timedelta(days=config.WINDOW_DAYS)
     lo, hi = price * (1 - config.FETCH_STRIKE_BAND), price * (1 + config.FETCH_STRIKE_BAND)
@@ -412,13 +436,94 @@ def parse_chain(ticker: str, body: bytes, as_of: datetime, cal: TradingCalendar 
                           "total": len(contracts), "differ_frac": None, "payload_ts": as_of.isoformat()})
 
 
+_CLOSES: dict[tuple[str, str], float] = {}
+
+
+def quote_close(ticker: str, day) -> float | None:
+    """Schwab's regularMarketLastPrice when its trade time falls on `day`: the official regular-session close. Checked
+    2026-12-21 after hours against Alpaca's daily bars (the closing auction): SPY 731.48, QQQ 677.99, TSLA 391.54,
+    AAPL 342.01, NVDA 141.44 and BRK/B 577.74, all equal, while Schwab's lastPrice held after-hours prints."""
+    client = _client(_creds_or_raise())
+    sym = market_symbol(ticker)
+    r = client.quotes(sym, fields="regular")
+    if r.status_code == 401:
+        _drop_client()
+        raise AuthRequired(f"Schwab rejected the sign-in (401). {SIGN_IN_HINT}", status=401)
+    if r.status_code != 200:
+        raise SourceError(f"Schwab quotes answered {r.status_code}", status=r.status_code)
+    try:
+        reg = ((r.json() or {}).get(sym) or {}).get("regular") or {}
+    except ValueError:
+        raise SourceError("Schwab quotes returned something other than JSON") from None
+    px, t = _num(reg.get("regularMarketLastPrice")), _ms(reg.get("regularMarketTradeTime"))
+    if px and px > 0 and t is not None and t.astimezone(NY).date() == day:
+        return px
+    return None
+
+
+def daily_close(ticker: str, day) -> float | None:
+    """Schwab's daily candle close for `day` (regular session). The second choice after quote_close: on 2026-12-21 it
+    matched the closing auction for SPY, TSLA and AAPL but read NVDA at 141.4681 against an official 141.44.
+    None when Schwab has no candle for that day yet."""
+    client = _client(_creds_or_raise())
+    start = datetime.combine(day, datetime.min.time(), tzinfo=NY)
+    r = client.price_history(market_symbol(ticker), periodType="month", frequencyType="daily", frequency=1,
+                             startDate=start - timedelta(days=5), endDate=start + timedelta(days=1),
+                             needExtendedHoursData=False)
+    if r.status_code == 401:
+        _drop_client()
+        raise AuthRequired(f"Schwab rejected the sign-in (401). {SIGN_IN_HINT}", status=401)
+    if r.status_code != 200:
+        raise SourceError(f"Schwab price history answered {r.status_code}", status=r.status_code)
+    try:
+        rows = (r.json() or {}).get("candles") or []
+    except ValueError:
+        raise SourceError("Schwab price history returned something other than JSON") from None
+    for b in reversed(rows):
+        t, c = _ms(b.get("datetime")), _num(b.get("close"))
+        if t is not None and t.astimezone(NY).date() == day:
+            return c if c and c > 0 else None
+    return None
+
+
+def regular_close(ticker: str, as_of: datetime, cal: TradingCalendar | None) -> float | None:
+    """The last regular-session close of an ETF or stock while the market is closed, never an after-hours print. Same
+    rule as the Alpaca path: the official close (Schwab's regular-market last price) first, then the daily candle, then
+    the close of the last one minute candle before the bell. Cached per ticker and session only once REGULAR_CLOSE_SETTLE_S has passed since the
+    bell, so a read just after 4 PM (before the auction prints) is never kept for the night.
+    None for indexes (no extended hours), during the session, or with no calendar."""
+    ticker = ticker.upper()
+    if ticker in config.INDEX_TICKERS or cal is None or cal.market_open(as_of):
+        return None
+    try:
+        close = cal.last_close(as_of)
+    except ValueError:
+        return None
+    day = close.astimezone(NY).date()
+    key = (ticker, day.isoformat())
+    if key in _CLOSES:
+        return _CLOSES[key]
+    px = quote_close(ticker, day)
+    if px is None:
+        px = daily_close(ticker, day)
+    if px is None:
+        bars = [b for b in minute_bars(ticker, day) if b["t"] + timedelta(minutes=1) <= close]
+        px = float(bars[-1]["c"]) if bars else None
+    if px is not None and (as_of - close).total_seconds() >= config.REGULAR_CLOSE_SETTLE_S:
+        _CLOSES[key] = px
+        if len(_CLOSES) > 512:
+            _CLOSES.pop(next(iter(_CLOSES)))
+    return px
+
+
 def fetch_chain(ticker: str, as_of: datetime, cal: TradingCalendar | None) -> Chain:
     """One request for the whole 0 to 7 day window. Any failure (Schwab, schwabdev, a locked sign-in file) becomes a
     SourceError and starts a cooldown, so the map falls back instead of failing."""
     if cooling_down(ticker):
         raise SourceError(last_error(ticker) or "Schwab is cooling down after a failure")
     try:
-        ch = parse_chain(ticker, fetch_raw(ticker, as_of), as_of, cal)
+        close_px = regular_close(ticker, as_of, cal)
+        ch = parse_chain(ticker, fetch_raw(ticker, as_of), as_of, cal, close_price=close_px)
     except SourceError as e:
         _fail(ticker, str(e))
         raise

@@ -428,6 +428,17 @@ def test_board_levels_follow_the_selected_expiry(client):
     assert (b["levels"]["call_wall"], b["levels"]["put_wall"]) == (m["call_wall"], m["put_wall"])
     assert b["levels"]["flip"] == pytest.approx(m["nearest_zero_gamma"], abs=1e-3)   # the map rounds to 4 places
     assert len(b["expiries"]) > 1                                       # the cells still show every expiry
+    # the wall sizes are the selected expiry's own call and put GEX at those strikes
+    e = next(x for x in b["expiries"] if x["expiry"] == first)
+    ks = b["strikes"]
+    if b["levels"]["call_wall"] in ks:
+        i = ks.index(b["levels"]["call_wall"])
+        assert b["levels"]["call_wall_gex"] == pytest.approx(e["call"][i], rel=1e-3, abs=1.0)
+        assert b["levels"]["call_wall_gex"] > 0
+    if b["levels"]["put_wall"] in ks:
+        i = ks.index(b["levels"]["put_wall"])
+        assert b["levels"]["put_wall_gex"] == pytest.approx(e["put"][i], rel=1e-3, abs=1.0)
+        assert b["levels"]["put_wall_gex"] < 0
 
 
 def test_api_rejects_bad_params(client):

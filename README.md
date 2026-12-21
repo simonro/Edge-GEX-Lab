@@ -66,8 +66,9 @@ allow no commercial use; you download it yourself, for personal research. If OCC
 map falls back to Alpaca open interest and says so.
 
 **Schwab** (optional, your account, REST only): only when you set Schwab keys and sign in. Real-time
-SPX and NDX option chains and one-minute index prices from `api.schwabapi.com`, plus the sign-in itself. It receives your app key,
-your sign-in and the index you open. The app reads market data only: it calls no account or trading
+option chains for SPX, NDX, SPY, QQQ and any optionable stock, plus one-minute prices (index candles, and a
+stock's regular-session close while the market is closed), from `api.schwabapi.com`, plus the sign-in itself.
+It receives your app key, your sign-in and the tickers you open. The app reads market data only: it calls no account or trading
 endpoint and never opens Schwab's streamer.
 
 **Cboe delayed quotes** (public, no account): the NDX option chain when Schwab is not connected, from
@@ -207,11 +208,11 @@ shortcut at the new folder.
 | `APCA_API_KEY_ID`, `APCA_API_SECRET_KEY` | Every map: SPY, QQQ, SPX and stocks (Alpaca quotes, spot and volume). |
 | `ALPACA_MODE` | `paper` (default) or `live`: which Alpaca account the keys belong to. Market data is the same. |
 | `ALPACA_ENV_FILE` (environment variable, not `.env`) | Optional path to a `.env` file somewhere else that already holds your Alpaca keys, used instead of the `.env` next to this README. Keys set directly as environment variables win over both. |
-| `SCHWAB_APP_KEY`, `SCHWAB_APP_SECRET`, `SCHWAB_CALLBACK_URL` | Optional: real-time SPX and NDX from Schwab (see [Data sources](#data-sources)). The callback must match your Schwab app exactly, `https://127.0.0.1` by default. |
+| `SCHWAB_APP_KEY`, `SCHWAB_APP_SECRET`, `SCHWAB_CALLBACK_URL` | Optional: real-time option chains from Schwab for every ticker (see [Data sources](#data-sources)). The callback must match your Schwab app exactly, `https://127.0.0.1` by default. |
 | `SCHWAB_ENV_FILE` (`.env` or environment variable) | Optional path to another app's `.env` that already holds Schwab keys (Edge Trader for Schwab's, for example). Used only when this `.env` sets no `SCHWAB_APP_KEY`; then the keys, callback and sign-in file all come from that file (or environment variables), never from this `.env`. |
 | `SCHWAB_TOKENS_DB` (`.env` or environment variable) | Where the Schwab sign-in lives. Default: `~/.schwabdev/edge-gex-lab.db` for keys set here, or `~/.schwabdev/tokens.db` (shared with Edge Trader) for keys from `SCHWAB_ENV_FILE`. With shared keys, set it in that app's `.env` or as an environment variable. Two different Schwab apps must never share one file: a sign-in replaces the file's only entry. |
 | `GEXLAB_SCHWAB` (environment variable, not `.env`) | `0` turns the Schwab source off even when keys are set. |
-| `GEXLAB_SCHWAB_TICKERS` (environment variable, not `.env`) | Which indexes the live map takes from Schwab, `SPX,NDX` by default (indexes only). |
+| `GEXLAB_SCHWAB_TICKERS` (environment variable, not `.env`) | Which tickers the live map takes from Schwab: `ALL` by default, or a comma list such as `SPX,NDX` to keep the rest on Alpaca. |
 | `GEXLAB_PORT` (environment variable, not `.env`) | Port for `launch.bat` and the web dev server's proxy, 8240 by default. Example: `set GEXLAB_PORT=8250` then `launch.bat`. For the manual start, pass the same number to `--port`. |
 | `GEXLAB_NO_BROWSER` (environment variable, not `.env`) | `1` stops `launch.bat` from opening your browser. |
 | `GEXLAB_NO_UPDATE_CHECK` (environment variable, not `.env`) | `1` turns off the once-a-day check for a new release on GitHub. |
@@ -249,14 +250,18 @@ source unlocks, whether it is connected, and how to connect it.
 | Source | You need | Unlocks | Delay | Cost |
 |---|---|---|---|---|
 | Alpaca (required) | A free Alpaca account and its API keys | SPY, QQQ, stocks, SPX | 15 min on the free plan, real time on OPRA | Free, OPRA plan paid |
-| Schwab (optional) | A Schwab brokerage account and a Schwab developer app | Real-time SPX and NDX | Real time | Free with the account |
+| Schwab (optional) | A Schwab brokerage account and a Schwab developer app | Real-time SPX, NDX, SPY, QQQ and stocks | Real time | Free with the account |
 | OCC (automatic) | Nothing | Open interest for Alpaca chains | Prior session | Free |
 | Cboe (automatic) | Nothing | NDX when Schwab is off (blocked since Nov 20, 2026) | About 15 min | Free |
 
-The live map uses Schwab for SPX and NDX whenever it is connected, and falls back to Alpaca (SPX) or Cboe
-(NDX) when it is not, saying so on the map. SPX has two working sources, so its row in the panel has a
-picker: **Auto** (Schwab while connected, the default), **Schwab** or **Alpaca**. The lab saves the choice,
-and the map switches at once.
+The live map uses Schwab for every ticker whenever it is connected, and falls back to Alpaca (SPX, SPY, QQQ
+and stocks) or Cboe (NDX) when it is not, saying so on the map. SPX, SPY and QQQ have two working sources, so
+their rows in the panel have a picker: **Auto** (Schwab while connected, the default), **Schwab** or
+**Alpaca**. The lab saves the choice, and the map switches at once. Other stocks follow Auto.
+
+With the market closed, a stock or ETF map on Schwab is priced at the regular-session close (the official
+closing price), never an after-hours trade, the same rule as the Alpaca path. Indexes have no
+after-hours trading.
 
 ### Connect Schwab (optional)
 
@@ -270,7 +275,7 @@ and the map switches at once.
    panel within about 30 seconds.
 
 Schwab asks for this sign-in again every 7 days. Two days before it ends, the Data sources badge turns
-amber and a banner offers the sign-in; until you renew, SPX and NDX use the fallback sources. For safety
+amber and a banner offers the sign-in; until you renew, every ticker uses its fallback source. For safety
 the sign-in works only from the computer that runs the lab; on a headless server, reach the lab through
 an SSH tunnel.
 
@@ -351,7 +356,7 @@ screen, and saves it so a relaunch keeps it. Minutes it did not fetch are rebuil
 implied volatility, and the page labels them modeled. Those have no volume, so past marks with volume on appear
 only for minutes the lab saved.
 
-**Candles.** Stocks and ETFs use Alpaca's one-minute bars. SPX uses Schwab when it is connected, otherwise SPY
+**Candles.** Stocks and ETFs use Schwab's one-minute bars when Schwab serves the map, otherwise Alpaca's. SPX uses Schwab when it is connected, otherwise SPY
 scaled to SPX, and the label above the chart says which. NDX candles need Schwab.
 
 ## Voice alerts

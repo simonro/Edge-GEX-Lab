@@ -165,8 +165,13 @@ def test_service_falls_back_on_an_unexpected_schwab_error(monkeypatch):
     assert ch.feed == "cboe_delayed" and "Schwab is unavailable" in ch.warnings[0]
 
 
-def test_etfs_cannot_be_routed_to_schwab():
-    assert config.SCHWAB_TICKERS <= config.INDEX_TICKERS
+def test_every_ticker_routes_to_schwab_by_default_and_a_list_limits_it(monkeypatch):
+    monkeypatch.setattr(config, "SCHWAB_ALL", True)            # the default; a GEXLAB_SCHWAB_TICKERS in the shell is not
+    assert all(config.schwab_serves(t) for t in ("SPX", "NDX", "SPY", "QQQ", "aapl"))
+    monkeypatch.setattr(config, "SCHWAB_ALL", False)
+    monkeypatch.setattr(config, "SCHWAB_TICKERS", {"SPX", "NDX"})
+    assert config.schwab_serves("SPX") and not config.schwab_serves("SPY") and not config.schwab_serves("AAPL")
+    assert schwab.status()["tickers"] == ["NDX", "SPX"]
 
 
 def test_turned_off_by_env(monkeypatch):
@@ -326,9 +331,10 @@ class _FakeAlpaca:
 
 
 @pytest.mark.alpaca_index
-def test_only_spx_has_a_choice():
-    assert service.source_choices("SPX") == ["schwab", "alpaca"]
-    assert service.source_choices("NDX") == [] and service.source_choices("SPY") == []
+def test_every_ticker_but_ndx_has_a_choice():
+    for t in ("SPX", "SPY", "QQQ", "AAPL"):
+        assert service.source_choices(t) == ["schwab", "alpaca"]
+    assert service.source_choices("NDX") == []                 # Schwab or nothing since Cboe's block
 
 
 @pytest.mark.alpaca_index
@@ -360,8 +366,9 @@ def test_routes_and_choices_follow_the_pick(monkeypatch):
     keys(monkeypatch)
     tokens(schwab.tokens_path(), datetime.now(UTC) - timedelta(days=1))
     d = service.data_sources()
-    assert d["routes"]["SPX"] == "schwab" and d["choices"] == {"SPX": {"value": "auto",
-                                                                       "options": ["auto", "schwab", "alpaca"]}}
+    both = {"value": "auto", "options": ["auto", "schwab", "alpaca"]}
+    assert d["routes"]["SPX"] == "schwab" and d["choices"] == {"SPY": both, "QQQ": both, "SPX": both}
+    assert d["routes"]["SPY"] == "schwab" and d["routes"]["QQQ"] == "schwab"
     service.set_source_pref("SPX", "alpaca")
     d = service.data_sources()
     assert d["routes"]["SPX"] == "alpaca" and d["routes"]["NDX"] == "schwab" and d["choices"]["SPX"]["value"] == "alpaca"
@@ -464,3 +471,146 @@ def test_a_map_cooldown_does_not_turn_off_the_futures_view(monkeypatch):
     monkeypatch.setattr(schwab, "quarterly_quotes", lambda *a: _ndx_quarterly())
     monkeypatch.setattr(service.cboe, "fetch_raw", lambda *a, **k: pytest.fail("Cboe must not be called"))
     assert service.futures_view("NDX")["parity"]["source"] == "schwab"
+
+
+# ---------------------------------------------------------------- ETFs and stocks on Schwab (2026-12-21)
+
+STOCK_CLOSED = datetime(2026, 11, 20, 18, 30, tzinfo=NY).astimezone(UTC)     # after hours, same session
+
+
+def stock_payload(last=700.0, **over):
+    calls = {"2026-11-23:3": {"700.0": [opt("SPY   261123C00700000", 700, "CALL", bid=4.0, ask=4.2)],
+                              "705.0": [opt("SPY   261123C00705000", 705, "CALL", bid=1.9, ask=2.0)]}}
+    puts = {"2026-11-23:3": {"700.0": [opt("SPY   261123P00700000", 700, "PUT", bid=3.8, ask=4.0)],
+                             "695.0": [opt("SPY2  261123P00695000", 695, "PUT")]}}          # adjusted root: skipped
+    p = {"status": "SUCCESS", "underlying": {"last": last, "tradeTime": MS, "quoteTime": MS},
+         "underlyingPrice": last, "callExpDateMap": calls, "putExpDateMap": puts}
+    p.update(over)
+    return json.dumps(p).encode()
+
+
+def test_stock_chain_parses_in_session():
+    ch = schwab.parse_chain("SPY", stock_payload(), AS_OF, CAL)
+    syms = {c.symbol for c in ch.contracts}
+    assert ch.spot.price == 700.0 and ch.spot.basis == "last_trade"
+    assert syms == {"SPY261123C00700000", "SPY261123C00705000", "SPY261123P00700000"}
+    assert all(c.settlement == "PM" and c.oi == 500 for c in ch.contracts)
+
+
+def test_stock_spot_after_the_close_is_the_regular_close_not_an_after_hours_print():
+    ch = schwab.parse_chain("SPY", stock_payload(last=712.0), STOCK_CLOSED, CAL, close_price=701.5)
+    assert ch.spot.price == 701.5 and ch.spot.basis == "regular_close"
+    assert ch.spot.ts == CAL.last_close(STOCK_CLOSED)
+
+
+def test_stock_after_the_close_without_a_regular_close_falls_back():
+    with pytest.raises(SourceError, match="regular-session close"):
+        schwab.parse_chain("SPY", stock_payload(last=712.0), STOCK_CLOSED, CAL)
+
+
+def test_index_after_the_close_needs_no_bars():
+    assert schwab.regular_close("SPX", STOCK_CLOSED, CAL) is None
+    ch = schwab.parse_chain("SPX", payload(), STOCK_CLOSED, CAL)
+    assert ch.spot.basis == "regular_close" and ch.spot.price == 7010.0
+
+
+def test_regular_close_takes_the_daily_candle_and_caches_it_once_settled(monkeypatch):
+    close = CAL.last_close(STOCK_CLOSED)
+    calls = []
+
+    def daily(t, day):
+        calls.append((t, day))
+        return 701.25
+
+    monkeypatch.setattr(schwab, "quote_close", lambda t, d: None)
+    monkeypatch.setattr(schwab, "daily_close", daily)
+    monkeypatch.setattr(schwab, "minute_bars", lambda *a: pytest.fail("the daily candle was there"))
+    schwab._CLOSES.clear()
+    early = close + timedelta(minutes=2)                       # before the auction is final: used, not kept
+    assert schwab.regular_close("spy", early, CAL) == 701.25 and not schwab._CLOSES
+    assert schwab.regular_close("SPY", STOCK_CLOSED, CAL) == 701.25
+    assert schwab.regular_close("SPY", STOCK_CLOSED + timedelta(hours=1), CAL) == 701.25
+    assert calls == [("SPY", date(2026, 11, 20))] * 2
+    assert schwab.regular_close("SPY", AS_OF, CAL) is None                       # in session: Schwab's last
+
+
+def test_regular_close_falls_back_to_the_last_minute_bar_before_the_bell(monkeypatch):
+    close = CAL.last_close(STOCK_CLOSED)
+    monkeypatch.setattr(schwab, "quote_close", lambda t, d: None)
+    monkeypatch.setattr(schwab, "daily_close", lambda t, d: None)
+    monkeypatch.setattr(schwab, "minute_bars", lambda t, d: [
+        {"t": close - timedelta(minutes=2), "o": 1, "h": 1, "l": 1, "c": 700.9},
+        {"t": close - timedelta(minutes=1), "o": 1, "h": 1, "l": 1, "c": 701.1},
+        {"t": close + timedelta(minutes=5), "o": 1, "h": 1, "l": 1, "c": 709.0}])     # after hours: ignored
+    schwab._CLOSES.clear()
+    assert schwab.regular_close("QQQ", STOCK_CLOSED, CAL) == 701.1
+
+
+def test_stock_fetch_after_the_close_uses_the_daily_candle(monkeypatch):
+    schwab._CLOSES.clear()
+    monkeypatch.setattr(schwab, "quote_close", lambda t, d: 699.75)
+    monkeypatch.setattr(schwab, "daily_close", lambda *a: pytest.fail("the official close was there"))
+    monkeypatch.setattr(schwab, "fetch_raw", lambda t, as_of: stock_payload(last=712.0))
+    ch = schwab.fetch_chain("SPY", STOCK_CLOSED, CAL)
+    assert ch.spot.price == 699.75 and ch.spot.basis == "regular_close"
+
+
+def test_class_shares_use_schwabs_slash_and_the_occ_root():
+    assert schwab.market_symbol("brk.b") == "BRK/B"
+    assert schwab._settlement("BRK.B", "BRKB", None) == "PM"
+    assert schwab._settlement("BRK.B", "BRKB1", None) is None
+
+
+def test_a_typed_stock_failing_does_not_turn_the_source_amber(monkeypatch, tmp_path):
+    keys(monkeypatch)
+    tokens(schwab.tokens_path(), datetime.now(UTC) - timedelta(days=1))
+    schwab._fail("XYZ", "Schwab returned no XYZ contracts")
+    assert schwab.status()["state"] == "connected"
+    schwab._fail("SPY", "Schwab answered 500")
+    assert schwab.status()["state"] == "error"
+
+
+def test_live_map_takes_spy_and_stocks_from_schwab_when_connected(monkeypatch):
+    monkeypatch.setattr(schwab, "connected", lambda: True)
+    monkeypatch.setattr(schwab, "fetch_chain", lambda t, now, cal: schwab.parse_chain(t, stock_payload(), now, cal))
+    monkeypatch.setattr(service, "AlpacaSource", lambda *a, **k: pytest.fail("Alpaca must not be called"))
+    assert service.fetch_chain("SPY", "low", now=AS_OF, cal=CAL).feed == "schwab"
+
+
+def test_spy_falls_back_to_alpaca_when_schwab_fails(monkeypatch):
+    monkeypatch.setattr(schwab, "connected", lambda: True)
+    monkeypatch.setattr(schwab, "fetch_chain", lambda *a: (_ for _ in ()).throw(SourceError("Schwab answered 400")))
+    monkeypatch.setattr(service, "AlpacaSource", _FakeAlpaca)
+    ch = service.fetch_chain("SPY", "low", now=AS_OF, cal=CAL)
+    assert ch.feed == "opra" and "Schwab is unavailable (Schwab answered 400)" in ch.warnings[0]
+
+
+def test_vol_drift_reference_survives_a_relaunch(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "CACHE_DIR", tmp_path)
+    monkeypatch.setattr(service, "_VOL_FIRST", {})
+    monkeypatch.setattr(service, "_VOL_LOADED", [True])
+    key = ("SPY", "2026-11-20", "2026-11-25", "PM", "schwab")
+    service._remember_first(key, 0.128, AS_OF, AS_OF)
+    monkeypatch.setattr(service, "_VOL_FIRST", {})             # a new process
+    monkeypatch.setattr(service, "_VOL_LOADED", [False])
+    service._vol_load()
+    assert service._VOL_FIRST[key]["iv"] == 0.128
+
+
+class _Resp:
+    def __init__(self, body, status=200):
+        self.status_code, self._b = status, body
+
+    def json(self):
+        return self._b
+
+
+def test_quote_close_takes_the_regular_market_price_of_that_day(monkeypatch):
+    day = date(2026, 11, 20)
+    t = int(CAL.last_close(STOCK_CLOSED).timestamp() * 1000)
+    body = {"NVDA": {"regular": {"regularMarketLastPrice": 141.44, "regularMarketTradeTime": t}}}
+    keys(monkeypatch)
+    tokens(schwab.tokens_path(), datetime.now(UTC) - timedelta(days=1))
+    monkeypatch.setattr(schwab, "_client", lambda c: type("C", (), {"quotes": lambda self, s, fields: _Resp(body)})())
+    assert schwab.quote_close("NVDA", day) == 141.44
+    assert schwab.quote_close("NVDA", day + timedelta(days=1)) is None     # a price from another session is not used

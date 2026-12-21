@@ -664,7 +664,7 @@ export default function LiveMap({ initialTicker, onTicker }: { initialTicker: st
       {fatal ? (
         <>
           <ErrorState error={fatal} onRetry={retryAll} what={`the ${ticker} map`} />
-          {(ticker === "SPX" || ticker === "NDX") && (
+          {ticker && (
             <p className="source-hint">
               {ticker} can also come from Schwab, in real time, if you have a Schwab account.{" "}
               <button type="button" className="linkish" onClick={openSources}>

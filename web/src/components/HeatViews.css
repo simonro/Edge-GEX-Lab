@@ -24,6 +24,7 @@
 .hb-lbl { margin-left: 6px; font-size: 9.5px; font-weight: 700; padding: 0 4px; }
 .hb-lbl.cw { background: #2fe6ff; color: #000; }
 .hb-lbl.pw { background: #ff8ae2; color: #000; }
+.hb-lbl.cpw { background: linear-gradient(90deg, #2fe6ff, #ff8ae2); color: #000; }
 .hb-lbl.sp { background: #fff; color: #000; }
 .chart-notes p.warn { color: var(--amber, #c9a25e); }
 .view-tabs { margin-bottom: 8px; }

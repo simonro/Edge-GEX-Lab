@@ -389,15 +389,23 @@ export function HeatBoard({ d, fut, height, selected }: { d: HeatMap; fut?: FutC
         </thead>
         <tbody>
           {d.strikes.map((k, i) => {
-            const labels: [string, string][] = [];
-            if (k === d.levels.call_wall) labels.push([`CALL WALL ${scope}`, "cw"]);
-            if (k === d.levels.put_wall) labels.push([`PUT WALL ${scope}`, "pw"]);
+            const labels: [string, string, string][] = [];
+            const L = d.levels;
+            const cg = L.call_wall_gex != null ? ` ${gex(L.call_wall_gex)}` : "";
+            const pg = L.put_wall_gex != null ? ` ${gex(L.put_wall_gex)}` : "";
+            if (k === L.call_wall && k === L.put_wall) {
+              // Both walls on one strike: the largest call and put GEX cancel in the Net column, so show both sides.
+              labels.push([`CALL + PUT WALL ${scope}${cg}${pg ? " /" + pg : ""}`, "cpw", `Largest call GEX and largest put GEX ${scopeTitle}. They offset in the Net column.`]);
+            } else {
+              if (k === L.call_wall) labels.push([`CALL WALL ${scope}${cg}`, "cw", `Largest call GEX ${scopeTitle}`]);
+              if (k === L.put_wall) labels.push([`PUT WALL ${scope}${pg}`, "pw", `Largest put GEX ${scopeTitle}`]);
+            }
             return (
               <tr key={k} className={i === spotIdx ? "spot" : ""}>
                 <td className="k">
                   {fut ? futPx(toFut(k, fut)) : fmtStrike(k)}
-                  {labels.map(([t, c]) => (
-                    <span key={t} className={`hb-lbl ${c}`} title={`${c === "cw" ? "Largest call GEX" : "Largest put GEX"} ${scopeTitle}`}>{t}</span>
+                  {labels.map(([t, c, tip]) => (
+                    <span key={c} className={`hb-lbl ${c}`} title={tip}>{t}</span>
                   ))}
                   {i === spotIdx && <span className="hb-lbl sp">SPOT {levelText(d.spot, fut, 2)}</span>}
                 </td>

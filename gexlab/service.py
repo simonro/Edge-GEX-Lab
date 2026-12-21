@@ -613,12 +613,46 @@ def demo_vol_reference(ticker: str, expiry: date, settlement: str) -> dict | Non
     return {"iv": float(r["iv"]), "ts": r["ts"], "data_ts": r["ts"], "source": "demo", "kind": "snapshot"}
 
 
+_VOL_LOADED = [False]
+
+
+def _vol_file() -> Path:
+    return Path(config.CACHE_DIR) / "vol_first.json"
+
+
+def _vol_load() -> None:
+    """Today's first readings from disk, once per process, so a relaunch keeps the session's reference. That matters
+    for Schwab-fed maps (SPX, NDX and, since 2026-12-21, SPY, QQQ and stocks), which never take the recorder's."""
+    with _VOL_LOCK:
+        if _VOL_LOADED[0]:
+            return
+        _VOL_LOADED[0] = True
+        try:
+            rows = json.loads(_vol_file().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        for k, v in (rows.items() if isinstance(rows, dict) else ()):
+            if isinstance(v, dict) and {"iv", "ts", "data_ts"} <= set(v):
+                _VOL_FIRST.setdefault(tuple(str(k).split("|")), v)
+
+
+def _vol_save() -> None:
+    from gexlab.sources.base import atomic_write_bytes
+    try:
+        _vol_file().parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_bytes(_vol_file(), json.dumps({"|".join(k): v for k, v in _VOL_FIRST.items()}).encode("utf-8"))
+    except OSError as e:
+        log.warning("could not save the Vol Drift reference: %s", e)
+
+
 def _remember_first(key: tuple, iv: float, at: datetime, data_ts: datetime) -> dict:
+    _vol_load()
     with _VOL_LOCK:
         if key not in _VOL_FIRST:
             for k in [k for k in _VOL_FIRST if k[1] != key[1]]:
                 del _VOL_FIRST[k]                       # keep one session in memory
             _VOL_FIRST[key] = {"iv": iv, "ts": iso_z(at), "data_ts": iso_z(data_ts), "source": "app", "kind": None}
+            _vol_save()
         return _VOL_FIRST[key]
 
 
@@ -704,6 +738,7 @@ def vol_drift(ticker: str, chain: Chain, cal: TradingCalendar, now: datetime, ma
         if market_open and day == ny_today(now) and known and min(times) >= opened and chain.valuation >= opened:
             first = _remember_first(key, res.iv, chain.valuation, max(times))
         else:
+            _vol_load()
             with _VOL_LOCK:
                 first = _VOL_FIRST.get(key)
         ref = ref or first
@@ -907,9 +942,9 @@ SOURCE_SETUP = {
 
 def source_choices(ticker: str) -> list[str]:
     """Live map sources a user may pick between for a ticker (besides "auto"). Only tickers with two working sources:
-    SPX (Schwab or Alpaca). NDX has only Schwab since Cboe's block; SPY, QQQ and stocks only Alpaca."""
-    out = [s for s, ok in (("schwab", ticker in config.SCHWAB_TICKERS), ("alpaca", ticker in config.ALPACA_INDEX))
-           if ok]
+    SPX, SPY, QQQ and stocks (Schwab or Alpaca). NDX has only Schwab since Cboe's block."""
+    alpaca = ticker in config.ALPACA_INDEX or ticker not in config.INDEX_TICKERS
+    out = [s for s, ok in (("schwab", config.schwab_serves(ticker)), ("alpaca", alpaca)) if ok]
     return out if len(out) > 1 else []
 
 
@@ -952,7 +987,7 @@ def invalidate_chains(tickers: list[str] | None = None) -> None:
 
 def _use_schwab(ticker: str) -> tuple[bool, str | None]:
     """(use Schwab now, why not: shown on the map whenever Schwab is set up but cannot serve this ticker)."""
-    if ticker not in config.SCHWAB_TICKERS:
+    if not config.schwab_serves(ticker):
         return False, None
     pref = source_pref(ticker)
     if pref == "alpaca":
@@ -970,7 +1005,7 @@ def _active_source(ticker: str, schwab_on: bool) -> str | None:
     """Which source the live map uses for a pinned ticker right now (None: nothing can serve it)."""
     if config.is_demo():
         return "demo"
-    if (schwab_on and ticker in config.SCHWAB_TICKERS and source_pref(ticker) != "alpaca"
+    if (schwab_on and config.schwab_serves(ticker) and source_pref(ticker) != "alpaca"
             and not schwab.cooling_down(ticker)):
         return "schwab"
     if ticker in config.CBOE_TICKERS:
@@ -987,10 +1022,13 @@ def data_sources() -> dict:
     opts = FEED_STATE["options"]
     rows = [
         {"id": "alpaca", "name": "Alpaca", "required": True, "state": "connected" if alpaca_keys else "no_keys",
-         "tickers": ["SPY", "QQQ", "stocks"] + sorted(config.ALPACA_INDEX),
+         "tickers": [f"{t} (fallback)" if schwab_on and (config.SCHWAB_ALL or config.schwab_serves(t)) else t
+                     for t in ["SPY", "QQQ", "stocks", *sorted(config.ALPACA_INDEX)]],
          "delay": "real time (OPRA plan)" if opts == "opra" else "about 15 min (free plan)" if opts == "indicative"
          else "checked on first use",
-         "detail": "Option chains for ETFs and stocks, and SPX unless Schwab is connected." if alpaca_keys
+         "detail": ("Option chains for ETFs, stocks and SPX when Schwab is not connected (or a ticker is set to "
+                    "Alpaca)." if config.SCHWAB_ALL else
+                    "Option chains for ETFs and stocks, and SPX unless Schwab is connected.") if alpaca_keys
          else "Not set up. SPY, QQQ, stocks and SPX need it."},
         {"id": "schwab", "name": "Schwab", "required": False, "state": sch["state"], "tickers": sch["tickers"],
          "delay": "real time", "hours_left": sch["hours_left"], "detail": sch["detail"],
@@ -998,7 +1036,7 @@ def data_sources() -> dict:
         {"id": "cboe", "name": "Cboe", "required": False,
          "state": "cooling" if any(cboe.cooling_down(t) for t in config.CBOE_TICKERS) else
          ("standby" if config.CBOE_TICKERS else "unused"),
-         "tickers": [f"{t} (fallback)" if schwab_on and t in config.SCHWAB_TICKERS else t
+         "tickers": [f"{t} (fallback)" if schwab_on and config.schwab_serves(t) else t
                      for t in sorted(config.CBOE_TICKERS)], "delay": "about 15 min",
          "detail": ("Free delayed index quotes, used for NDX only when Schwab is not connected. " if schwab_on else
                     "Free delayed index quotes. ") +
@@ -1087,7 +1125,7 @@ def futures_view(ticker: str, override_price: float | None = None, override_basi
     if load_credentials() is not None:
         src = AlpacaSource(who="futures")
         trade_at, latest = src.trade_at, src.latest_trade
-    if (index in config.SCHWAB_TICKERS and source_pref(index) != "alpaca" and schwab.connected()
+    if (config.schwab_serves(index) and source_pref(index) != "alpaca" and schwab.connected()
             and not schwab.cooling_down(f"{index} futures")):
         # Schwab connected and not set aside for this index in Data sources: the live index level and the quarterly AM options from one Schwab request. NDX has no
         # other working source since Cboe's block; SPX gets a real index level instead of the parity estimate.

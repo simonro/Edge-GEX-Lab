@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 # ---------------------------------------------------------------- identity
-APP_VERSION = "1.6.1"            # The public release this build is. Bump it before tagging a release: the update check
+APP_VERSION = "1.7.0"            # The public release this build is. Bump it before tagging a release: the update check
                                  # (gexlab/update_check.py) compares it with GitHub's latest release tag.
 UPDATE_REPO = "simonro/Edge-GEX-Lab"  # Where the update check looks for releases (the public repo).
 UPDATE_EVERY_H = 24              # At most one update check a day; the answer is cached in CACHE_DIR.
@@ -152,11 +152,25 @@ CBOE_OI_SAME_MAX_FRAC = 0.01     # When at most 1% of the contracts both feeds r
 # gamma and open interest (SPXW and NDXP 0DTE, every contract near the money with OI). The full 0 to 7 day window is
 # one request (SPX 5.2 MB in 2.6 s, NDX 6.1 MB in 3.4 s, not truncated). Schwab is optional: without keys and a
 # sign-in, nothing changes. The recorder and the studies never use it (their cohort stays on Alpaca).
-SCHWAB_TICKERS = INDEX_TICKERS & {t.strip().upper() for t in os.getenv("GEXLAB_SCHWAB_TICKERS", "SPX,NDX").split(",")
-                                  if t.strip()}
-                                 # Tickers the live map takes from Schwab when it is connected. Indexes only: SPY and
-                                 # QQQ already have real-time quotes on Alpaca, and an ETF's after-hours last print
-                                 # would break the closed-market spot rule (indexes have no extended hours).
+_SCHWAB_RAW = os.getenv("GEXLAB_SCHWAB_TICKERS", "ALL").strip().upper()
+SCHWAB_ALL = _SCHWAB_RAW in ("ALL", "*")
+SCHWAB_TICKERS = INDEX_TICKERS if SCHWAB_ALL else {t.strip() for t in _SCHWAB_RAW.split(",") if t.strip()}
+                                 # Tickers the live map takes from Schwab when it is connected. Since 2026-12-21 every
+                                 # ticker (ALL): Alpaca's free plan is about 15 minutes delayed, Schwab is real time.
+                                 # Was indexes only, because an ETF or stock's after-hours last print would break the
+                                 # closed-market spot rule; schwab.fetch_chain now takes the regular-session close from
+                                 # Schwab's minute bars instead. A comma list (SPX,NDX) limits it to those tickers.
+
+
+REGULAR_CLOSE_SETTLE_S = 900      # A stock's Schwab close is cached for the night only from 15 min after the bell
+                                 # (the closing auction and the day's candle are final by then); earlier reads refetch.
+
+
+def schwab_serves(ticker: str) -> bool:
+    """Does the live map take this ticker from Schwab when Schwab is connected?"""
+    return SCHWAB_ALL or ticker.upper() in SCHWAB_TICKERS
+
+
 SCHWAB_DISABLED = os.getenv("GEXLAB_SCHWAB", "1").strip() == "0"  # GEXLAB_SCHWAB=0 turns the source off.
 SCHWAB_AUTHORIZE_URL = "https://api.schwabapi.com/v1/oauth/authorize"
 SCHWAB_SHARED_TOKENS_DB = "~/.schwabdev/tokens.db"   # schwabdev's default file. Used only when the keys come from

@@ -522,7 +522,7 @@ def _fetch_candles(ticker, chain, day, o, c, end, hit, service) -> dict:
         use_schwab, _ = service._use_schwab(ticker)
     except Exception:          # noqa: BLE001
         use_schwab = False
-    if ticker in config.INDEX_TICKERS and use_schwab:
+    if use_schwab:                 # the chain's own source: real time for indexes, ETFs and stocks (2026-12-21)
         try:
             from gexlab.sources import schwab
             bars = _in_session(schwab.minute_bars(ticker, day), o, c)
@@ -530,7 +530,7 @@ def _fetch_candles(ticker, chain, day, o, c, end, hit, service) -> dict:
                 return {**base, "bars": bars, "source": "schwab", "label": f"{ticker} price from Schwab",
                         "reason": None}
         except Exception as e:  # noqa: BLE001 - fall back below
-            if prev and prev.get("source") == "schwab":
+            if prev and prev.get("source") == "schwab" and ticker in config.INDEX_TICKERS:   # no other index price
                 return {**prev, "reason": f"Schwab candles failed ({e}); showing the last ones."}
     etf = {"SPX": "SPY", "NDX": "QQQ"}.get(ticker) if ticker in config.INDEX_TICKERS else ticker
     if etf is None or ticker == "NDX":
@@ -693,8 +693,15 @@ def _board(book: Book, spot: float, at_s: float, mode: str, range_pct: float, ex
     sel = book.only(exp_set)
     gs, _ = values(sel, spot, at_s, mode)
     cw, pw = walls_cp(sel, gs, spot)
+    k = sel.K.astype(float)
+    # The badge prints each wall's own size: a strike can hold the day's largest call and put GEX at once and still net
+    # out small, which the Net column alone cannot show.
+    cw_g = float(gs[(sel.sign > 0) & (k == cw)].sum()) if cw is not None else None
+    pw_g = float(gs[(sel.sign < 0) & (k == pw)].sum()) if pw is not None else None
     return {"strikes": strikes, "expiries": cols,
-            "levels": {"call_wall": cw, "put_wall": pw, "flip": flip_of(sel, spot, at_s, mode, grid=grid)}}
+            "levels": {"call_wall": cw, "put_wall": pw, "flip": flip_of(sel, spot, at_s, mode, grid=grid),
+                       "call_wall_gex": _round([cw_g])[0] if cw_g is not None else None,
+                       "put_wall_gex": _round([pw_g])[0] if pw_g is not None else None}}
 
 
 def _session(cols: list[Column], exp_set, mode: str, strikes: list[float]) -> dict:

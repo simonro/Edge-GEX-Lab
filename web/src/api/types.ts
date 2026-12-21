@@ -745,6 +745,9 @@ export interface HeatLevels {
   call_wall: number | null;
   put_wall: number | null;
   flip: number | null;
+  /** board only: summed call GEX at the call wall and put GEX at the put wall, selected expiries */
+  call_wall_gex?: number | null;
+  put_wall_gex?: number | null;
 }
 
 export interface HeatCandles {
