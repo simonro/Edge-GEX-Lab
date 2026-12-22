@@ -94,6 +94,21 @@ def test_by_expiry_rows_reconcile_with_coverage(client, ticker):
     assert sum(r["net_gex"] for r in m["by_expiry"]) == pytest.approx(m["totals"]["net_gex"], rel=1e-9, abs=1e-6)
 
 
+def test_unknown_host_is_rejected(client):
+    assert client.get("/api/health", headers={"host": "evil.example"}).status_code == 400
+
+
+def test_allowed_hosts_from_env(monkeypatch):
+    monkeypatch.setenv("GEXLAB_DEMO", "1")
+    monkeypatch.setenv("GEXLAB_ALLOWED_HOSTS", "gex.example")
+    import importlib
+    from gexlab import api
+    importlib.reload(api)
+    c = TestClient(api.app, base_url="http://gex.example")
+    assert c.get("/api/health").status_code == 200
+    assert c.get("/api/health", headers={"host": "evil.example"}).status_code == 400
+
+
 def test_map_lead_is_short_and_says_gamma_flip(client):
     m = client.get("/api/map", params={"ticker": "SPY"}).json()
     lead = m["lead"]

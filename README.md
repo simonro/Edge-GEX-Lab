@@ -214,6 +214,7 @@ shortcut at the new folder.
 | `GEXLAB_SCHWAB` (environment variable, not `.env`) | `0` turns the Schwab source off even when keys are set. |
 | `GEXLAB_SCHWAB_TICKERS` (environment variable, not `.env`) | Which tickers the live map takes from Schwab: `ALL` by default, or a comma list such as `SPX,NDX` to keep the rest on Alpaca. |
 | `GEXLAB_PORT` (environment variable, not `.env`) | Port for `launch.bat` and the web dev server's proxy, 8240 by default. Example: `set GEXLAB_PORT=8250` then `launch.bat`. For the manual start, pass the same number to `--port`. |
+| `GEXLAB_ALLOWED_HOSTS` (environment variable, not `.env`) | Extra Host names the server accepts, comma-separated. Default is only `127.0.0.1` and `localhost`. Set this when a reverse proxy sends another name. |
 | `GEXLAB_NO_BROWSER` (environment variable, not `.env`) | `1` stops `launch.bat` from opening your browser. |
 | `GEXLAB_NO_UPDATE_CHECK` (environment variable, not `.env`) | `1` turns off the once-a-day check for a new release on GitHub. |
 | `GEXLAB_STRADDLE_INDICATIVE` (environment variable, not `.env`) | `1` shows the expected move on Alpaca's free indicative feed too (off by default: those quotes are delayed). |

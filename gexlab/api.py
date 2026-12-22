@@ -8,6 +8,7 @@ GEXLAB_DEMO=1 serves synthetic fixtures with no keys and no network.
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import asynccontextmanager
 from datetime import date
 
@@ -30,9 +31,19 @@ async def _lifespan(_app: FastAPI):
     yield
 
 
+def allowed_hosts() -> list[str]:
+    """Loopback always. GEXLAB_ALLOWED_HOSTS adds reverse-proxy names (comma-separated)."""
+    hosts = ["127.0.0.1", "localhost"]
+    for raw in os.getenv("GEXLAB_ALLOWED_HOSTS", "").split(","):
+        host = raw.strip()
+        if host and host not in hosts:
+            hosts.append(host)
+    return hosts
+
+
 app = FastAPI(title="Edge GEX Lab", version=config.MODEL_VERSION, lifespan=_lifespan)
 # Refuse rebound hostnames before any route can expose local data.
-app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"], www_redirect=False)
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts(), www_redirect=False)
 app.add_middleware(CORSMiddleware, allow_origins=["http://127.0.0.1:5240", "http://localhost:5240"],
                    allow_methods=["GET", "POST"], allow_headers=["*"])
 
