@@ -258,15 +258,17 @@ export default function LiveMap({ initialTicker, onTicker }: { initialTicker: st
     exps.reload();
     map.reload();
   };
-  // A source picked in Data sources for this ticker: refresh now instead of at the next 60 s tick.
+  // A source picked in Data sources for this ticker (or Stocks, for a typed stock): refresh now instead of at the
+  // next 60 s tick.
   const reloadMap = map.reload;
   useEffect(() => {
     const on = (e: Event) => {
-      if ((e as CustomEvent<string>).detail === ticker) reloadMap();
+      const t = (e as CustomEvent<string>).detail;
+      if (t === ticker || (t === "STOCKS" && !pinned.includes(ticker))) reloadMap();
     };
     window.addEventListener(SOURCE_CHANGED_EVENT, on);
     return () => window.removeEventListener(SOURCE_CHANGED_EVENT, on);
-  }, [ticker, reloadMap]);
+  }, [ticker, reloadMap, pinned]);
 
   // default range: the widest of 2/5/10% that keeps the ladder under ~80 strikes (~45 in Present
   // mode, so each bar stays thick enough to read on a phone)

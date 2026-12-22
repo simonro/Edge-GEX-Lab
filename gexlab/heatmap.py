@@ -749,3 +749,11 @@ def _ago(cols: list[Column], exp_set, mode: str, strikes: list[float], charm: bo
         out[str(mins)] = {"t": iso_z(col.t), "kind": col.kind, "gex": _round(per_strike(b, g, strikes)),
                           "charm": _round(per_strike(b, ch, strikes)) if charm else None}
     return out, no_volume
+
+
+def forget_candles(tickers: list[str]) -> None:
+    """Drop cached session candles (a source pick changed), so the next read fetches from the new source instead of
+    showing the old one for up to CANDLE_TTL_S."""
+    with _CANDLE_LOCK:
+        for t in tickers:
+            _CANDLES.pop(t.upper(), None)

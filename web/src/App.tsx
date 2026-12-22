@@ -1,4 +1,4 @@
-import { Component, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Component, useCallback, useEffect, useState, type ReactNode } from "react";
 import { API_HOST, MOCK, api } from "./api/client";
 import { DemoContext, MetaContext, PresentContext, type TopMeta } from "./components/ui";
 import UpdateBanner from "./components/UpdateBanner";
@@ -95,20 +95,9 @@ export default function App() {
   const demo = MOCK || health.data?.demo === true;
   const [present, togglePresent] = usePresentMode();
 
-  // No ticker in the URL: SPY. Since Cboe blocked its free feed (2026-11-20) every map needs Alpaca keys, so a
-  // keyless install opens on SPY and its error says where the keys go.
-  const ticker = (params.get("ticker") || "SPY").toUpperCase();
-
-  // Data sources: read at start and every 5 minutes (the Schwab countdown), and again whenever the panel opens or the
-  // ticker changes (a stock on screen gets its own row and source picker).
-  const route = NAV.some((n) => n.path === path) ? path : "/live";
-  // Only the Live map's ticker gets a stock row: Replay keeps its own ticker out of the URL.
-  const screen = route === "/live" ? ticker : undefined;
-  const sources = useAsync(() => api.sources(screen), [screen]);
+  // Data sources: read at start and every 5 minutes (the Schwab countdown), and again whenever the panel opens.
+  const sources = useAsync(() => api.sources(), []);
   const [srcOverride, setSrcOverride] = useState<DataSources | null>(null);
-  useEffect(() => setSrcOverride(null), [screen]); // a pick's answer lists the old ticker's row; read again
-  const screenRef = useRef(screen);
-  screenRef.current = screen;
   const srcData = srcOverride ?? sources.data;
   const [srcOpen, setSrcOpen] = useState(false);
   const reloadSources = sources.reload;
@@ -126,7 +115,11 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [reloadSources]);
 
+  // No ticker in the URL: SPY. Since Cboe blocked its free feed (2026-11-20) every map needs Alpaca keys, so a
+  // keyless install opens on SPY and its error says where the keys go.
+  const ticker = (params.get("ticker") || "SPY").toUpperCase();
   const awaitingDefault = !params.get("ticker") && health.loading;
+  const route = NAV.some((n) => n.path === path) ? path : "/live";
 
   const setTicker = useCallback((t: string) => go(route, { ticker: t }), [go, route]);
 
@@ -171,12 +164,7 @@ export default function App() {
                 onClose={() => setSrcOpen(false)}
                 data={srcData}
                 error={sources.error}
-                onChange={(d, sent) => {
-                  // A pick's answer that lands after the ticker changed lists the old ticker's row: read again.
-                  if (sent !== screenRef.current) reloadSources();
-                  else setSrcOverride(d);
-                }}
-                screen={screen}
+                onChange={setSrcOverride}
               />
               <Boundary resetKey={route}>
                 {route === "/live" && !awaitingDefault && <LiveMap key="live" initialTicker={ticker} onTicker={setTicker} />}

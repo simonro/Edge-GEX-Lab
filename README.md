@@ -256,9 +256,9 @@ source unlocks, whether it is connected, and how to connect it.
 
 The live map uses Schwab for every ticker whenever it is connected, and falls back to Alpaca (SPX, SPY, QQQ
 and stocks) or Cboe (NDX) when it is not, saying so on the map. SPX, SPY, QQQ and stocks have two working
-sources, so their rows in the panel have a picker: **Auto** (Schwab while connected, the default), **Schwab** or
-**Alpaca**. A stock gets its row when you open it, and keeps it while it is set to Schwab or Alpaca. The lab
-saves the choice, and the map switches at once.
+sources, so the panel has a picker for each of SPX, SPY and QQQ, plus one **Stocks** row for every other stock and
+ETF you type in: **Auto** (Schwab while connected, the default), **Schwab** or **Alpaca**. The lab saves the
+choice, and the map switches at once.
 
 With the market closed, a stock or ETF map on Schwab is priced at the regular-session close (the official
 closing price), never an after-hours trade, the same rule as the Alpaca path. Indexes have no

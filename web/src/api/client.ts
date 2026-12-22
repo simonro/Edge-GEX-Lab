@@ -71,9 +71,9 @@ const q = (params: Record<string, string | number | boolean | undefined>) =>
 export const api = {
   health: () => http<Health>("/api/health"),
   update: () => http<UpdateInfo>("/api/update"),
-  sources: (ticker?: string) => http<DataSources>(`/api/sources?${q({ ticker })}`),
-  setSourcePref: (ticker: string, source: string, screen?: string) =>
-    http<DataSources>("/api/sources/pref", { method: "POST", body: JSON.stringify({ ticker, source, screen }) }),
+  sources: () => http<DataSources>("/api/sources"),
+  setSourcePref: (ticker: string, source: string) =>
+    http<DataSources>("/api/sources/pref", { method: "POST", body: JSON.stringify({ ticker, source }) }),
   schwabLoginUrl: () => http<{ url: string }>("/api/sources/schwab/login"),
   schwabLogin: (url: string) =>
     http<DataSources>("/api/sources/schwab/login", { method: "POST", body: JSON.stringify({ url }) }),

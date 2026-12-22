@@ -940,6 +940,16 @@ SOURCE_SETUP = {
 }
 
 
+STOCKS = "STOCKS"     # the one saved choice every stock and ETF off the pinned chips shares (Data sources: Stocks)
+
+
+def _pref_key(ticker: str) -> str:
+    """Where a ticker's choice is saved: the pinned chips and indexes each have their own, every other stock shares
+    STOCKS (one Stocks row in the panel, never one per stock)."""
+    t = ticker.upper()
+    return t if t in config.PINNED_TICKERS or t in config.INDEX_TICKERS else STOCKS
+
+
 def source_choices(ticker: str) -> list[str]:
     """Live map sources a user may pick between for a ticker (besides "auto"). Only tickers with two working sources:
     SPX, SPY, QQQ and stocks (Schwab or Alpaca). NDX has only Schwab since Cboe's block."""
@@ -959,22 +969,32 @@ def _read_prefs() -> dict:
 def source_pref(ticker: str) -> str:
     """The saved choice for a ticker: auto (Schwab when connected) or one source. Saved by the lab, so every browser
     and the API agree; an unknown or stale value reads as auto."""
-    v = str(_read_prefs().get(ticker.upper(), "auto"))
+    key = _pref_key(ticker)
+    if key == STOCKS and not source_choices(STOCKS):     # list mode (GEXLAB_SCHWAB_TICKERS): no Stocks row to undo it
+        return "auto"
+    v = str(_read_prefs().get(key, "auto"))
     return v if v in source_choices(ticker.upper()) else "auto"
 
 
 def set_source_pref(ticker: str, value: str) -> None:
     from gexlab.sources.base import atomic_write_bytes
     ticker, value = ticker.upper(), (value or "").lower()
+    if _pref_key(ticker) != ticker:
+        raise SourceError(f"{ticker} follows the Stocks choice: set STOCKS instead", status=400)
     if value != "auto" and value not in source_choices(ticker):
         raise SourceError(f"{ticker} has no source choice {value!r}", status=400)
-    prefs = {k: v for k, v in _read_prefs().items() if str(k).upper() != ticker}   # a hand-edited "aapl" too
+    # also prunes keys nothing reads: 1.7.1 per-stock choices, hand-edited lowercase keys
+    prefs = {k: v for k, v in _read_prefs().items() if k != ticker and isinstance(k, str) and _pref_key(k) == k}
     if value != "auto":
         prefs[ticker] = value
     path = Path(config.SOURCE_PREFS_FILE)
     path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_bytes(path, json.dumps(prefs, indent=1).encode("utf-8"))
-    invalidate_chains([ticker])                  # the next map request uses the new source at once
+    # the next map request uses the new source at once (for Stocks: every cached stock map)
+    moved = [ticker] if ticker != STOCKS else [t for t in {*_CHAINS, *_LOCKS} if _pref_key(t) == STOCKS]
+    invalidate_chains(moved)
+    from gexlab import heatmap
+    heatmap.forget_candles(moved)                # candles follow at once too, not after their cache runs out
 
 
 def invalidate_chains(tickers: list[str] | None = None) -> None:
@@ -1002,7 +1022,7 @@ def _use_schwab(ticker: str) -> tuple[bool, str | None]:
 
 
 def _active_source(ticker: str, schwab_on: bool) -> str | None:
-    """Which source the live map uses for a ticker right now (None: nothing can serve it)."""
+    """Which source the live map uses for a pinned ticker (or STOCKS, any other stock) right now (None: nothing can serve it)."""
     if config.is_demo():
         return "demo"
     if (schwab_on and config.schwab_serves(ticker) and source_pref(ticker) != "alpaca"
@@ -1013,40 +1033,8 @@ def _active_source(ticker: str, schwab_on: bool) -> str | None:
     return "alpaca" if load_credentials() is not None else None
 
 
-_SAVED_ROWS_MAX = 20    # saved stocks listed in the panel; more still work, they just are not listed
-
-
-def _clean_ticker(t: object) -> str | None:
-    """A ticker as the API accepts it (letters, digits, one dot class share), uppercase; None for anything else."""
-    t = str(t or "").strip().upper()
-    return t if t and len(t) <= 10 and t.replace(".", "").isalnum() else None
-
-
-def _route_tickers(extra: tuple[str | None, ...]) -> list[str]:
-    """Rows in the panel's Right now table: the pinned chips, then any stock with a saved choice (so it can be set
-    back to Auto), then the extra tickers (on screen, just changed) that are stocks with a choice. Keys a hand edit
-    left in the prefs file (lowercase, junk, a value with no source) are skipped: they read as Auto and could never
-    be reset from the panel."""
-    out = list(config.PINNED_TICKERS)
-    if config.is_demo():
-        return out
-    saved = 0
-    for k, v in sorted(_read_prefs().items(), key=lambda kv: str(kv[0])):
-        t = _clean_ticker(k)
-        if t != k or t in out or v not in source_choices(t) or saved >= _SAVED_ROWS_MAX:
-            continue
-        out.append(t)
-        saved += 1
-    for x in extra:
-        x = _clean_ticker(x)
-        if x and x not in out and source_choices(x):
-            out.append(x)
-    return out
-
-
-def data_sources(*extra: str | None) -> dict:
-    """Every data source, its state, what it powers and how to connect it. Never calls a vendor. extra: the ticker on
-    screen (and one just changed); a stock gets its own row and source picker."""
+def data_sources() -> dict:
+    """Every data source, its state, what it powers and how to connect it. Never calls a vendor."""
     demo = config.is_demo()
     sch = schwab.status()
     schwab_on = sch["state"] in ("connected", "expiring", "error")    # signed in; "error" = one ticker cooling down
@@ -1082,8 +1070,9 @@ def data_sources(*extra: str | None) -> dict:
         r["setup"] = SOURCE_SETUP[r["id"]]
         if demo:
             r["state"], r["detail"] = "demo", "Demo mode: synthetic fixtures, no source is called."
-    # Stocks get rows only once Schwab is set up: without it a stock has one source and nothing to pick.
-    tickers = _route_tickers(extra if sch["state"] not in ("off", "not_installed", "no_keys") else ())
+    # Stocks: one row for every typed stock and ETF. Not in list mode (GEXLAB_SCHWAB_TICKERS), where a listed stock is
+    # on Schwab and the rest on Alpaca, so one row could not say which.
+    tickers = [*config.PINNED_TICKERS, *([STOCKS] if config.SCHWAB_ALL else [])]
     routes = {t: _active_source(t, schwab_on and not demo) for t in tickers}
     choices = {} if demo else {t: {"value": source_pref(t), "options": ["auto", *source_choices(t)]}
                                for t in tickers if source_choices(t)}

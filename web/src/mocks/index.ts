@@ -975,7 +975,7 @@ const MOCK_SOURCES: DataSources = {
     { id: "cboe", name: "Cboe", required: false, state: "demo", tickers: ["NDX"], delay: "about 15 min", detail: DEMO_DETAIL, setup: "No setup." },
     { id: "occ", name: "OCC", required: false, state: "demo", tickers: ["open interest"], delay: "prior session", detail: DEMO_DETAIL, setup: "No setup." },
   ],
-  routes: { SPY: "demo", QQQ: "demo", SPX: "demo", NDX: "demo" },
+  routes: { SPY: "demo", QQQ: "demo", SPX: "demo", NDX: "demo", STOCKS: "demo" },
   schwab_signin: { available: false, local_only: true },
 };
 
