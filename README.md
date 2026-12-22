@@ -171,6 +171,8 @@ cd web && npm ci && npm run build && cd ..
 .venv/bin/python -m uvicorn gexlab.api:app --host 127.0.0.1 --port 8240
 ```
 
+**Reverse proxy (optional):** the default server accepts only `Host: 127.0.0.1` and `Host: localhost`. If a proxy sends another name, set `GEXLAB_ALLOWED_HOSTS` to that name (comma-separated). The lab has no login, so keep it on a network you trust.
+
 **Install with an AI coding assistant:** if you use one (Claude Code, Codex, Cursor or similar), open it
 in an empty folder and paste this prompt:
 
