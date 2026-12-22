@@ -1,0 +1,11 @@
+services:
+  gexlab:
+    build: .
+    ports:
+      - "127.0.0.1:8240:8240"
+    environment:
+      GEXLAB_DEMO: ${GEXLAB_DEMO:-0}
+      GEXLAB_PORT: "8240"
+    volumes:
+      - ./.env:/app/.env:ro
+      - ./data:/app/data
