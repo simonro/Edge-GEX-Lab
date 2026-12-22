@@ -384,6 +384,76 @@ def test_pref_endpoint_refuses_tickers_without_a_choice(monkeypatch):
     assert r.status_code == 200 and r.json()["choices"]["SPX"]["value"] == "alpaca"
 
 
+@pytest.mark.alpaca_index
+def test_a_stock_on_screen_gets_its_own_row_and_picker(monkeypatch):
+    monkeypatch.delenv("GEXLAB_DEMO", raising=False)
+    monkeypatch.setenv("APCA_API_KEY_ID", "test")
+    monkeypatch.setenv("APCA_API_SECRET_KEY", "test")
+    keys(monkeypatch)
+    tokens(schwab.tokens_path(), datetime.now(UTC) - timedelta(days=1))
+    both = {"value": "auto", "options": ["auto", "schwab", "alpaca"]}
+    assert "AAPL" not in service.data_sources()["routes"]          # only the pinned chips by default
+    d = service.data_sources("aapl")
+    assert list(d["routes"]) == ["SPY", "QQQ", "SPX", "NDX", "AAPL"]
+    assert d["routes"]["AAPL"] == "schwab" and d["choices"]["AAPL"] == both
+    assert list(service.data_sources("SPY")["routes"]) == ["SPY", "QQQ", "SPX", "NDX"]   # no duplicate row
+    service.set_source_pref("AAPL", "alpaca")
+    d = service.data_sources()                                      # a saved stock stays listed, so it can go back
+    assert d["routes"]["AAPL"] == "alpaca" and d["choices"]["AAPL"]["value"] == "alpaca"
+    service.set_source_pref("AAPL", "auto")
+    assert "AAPL" not in service.data_sources()["routes"]
+
+
+@pytest.mark.alpaca_index
+def test_sources_endpoint_takes_the_ticker_on_screen(monkeypatch):
+    monkeypatch.delenv("GEXLAB_DEMO", raising=False)
+    keys(monkeypatch)
+    c = _client("127.0.0.1")
+    assert "TSLA" in c.get("/api/sources", params={"ticker": "TSLA"}).json()["choices"]
+    r = c.get("/api/sources", params={"ticker": "not a ticker!"})
+    assert r.status_code == 200 and list(r.json()["routes"]) == ["SPY", "QQQ", "SPX", "NDX"]
+    r = c.post("/api/sources/pref", json={"ticker": "tsla", "source": "alpaca"})
+    assert r.status_code == 200 and r.json()["choices"]["TSLA"]["value"] == "alpaca"
+    r = c.post("/api/sources/pref", json={"ticker": "TSLA", "source": "auto"})
+    assert r.status_code == 200 and r.json()["choices"]["TSLA"]["value"] == "auto"   # row kept after Auto
+    service.set_source_pref("AAPL", "alpaca")
+    r = c.post("/api/sources/pref", json={"ticker": "AAPL", "source": "auto", "screen": "TSLA"})
+    assert {"AAPL", "TSLA"} <= set(r.json()["routes"])          # resetting another stock keeps the one on screen
+    r = c.post("/api/sources/pref", json={"ticker": "SPY", "source": "auto", "screen": "bad ticker!"})
+    assert r.status_code == 200
+
+
+@pytest.mark.alpaca_index
+def test_a_stock_limited_off_schwab_gets_no_picker(monkeypatch):
+    monkeypatch.setattr(config, "SCHWAB_ALL", False)
+    monkeypatch.setattr(config, "SCHWAB_TICKERS", {"SPX", "NDX"})
+    assert service.source_choices("AAPL") == []
+    assert "AAPL" not in service.data_sources("AAPL")["routes"]
+
+
+@pytest.mark.alpaca_index
+def test_hand_edited_prefs_never_make_stuck_rows(monkeypatch):
+    monkeypatch.delenv("GEXLAB_DEMO", raising=False)
+    keys(monkeypatch)
+    config.SOURCE_PREFS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    config.SOURCE_PREFS_FILE.write_text(json.dumps({"": "alpaca", "not a ticker!": "alpaca", "aapl": "alpaca",
+                                                    "RUT": "x", "MSFT": "alpaca"}), encoding="utf-8")
+    assert list(service.data_sources()["routes"]) == ["SPY", "QQQ", "SPX", "NDX", "MSFT"]
+    service.set_source_pref("AAPL", "auto")                     # a lowercase key goes too
+    assert "aapl" not in json.loads(config.SOURCE_PREFS_FILE.read_text(encoding="utf-8"))
+
+
+@pytest.mark.alpaca_index
+def test_no_stock_rows_without_schwab_or_in_demo(monkeypatch):
+    monkeypatch.delenv("GEXLAB_DEMO", raising=False)
+    monkeypatch.delenv("SCHWAB_APP_KEY", raising=False)
+    monkeypatch.setattr(schwab, "status", lambda: {"state": "no_keys", "tickers": [], "hours_left": None,
+                                                   "detail": "", "last_error": None})
+    assert "AAPL" not in service.data_sources("AAPL")["routes"]
+    monkeypatch.setenv("GEXLAB_DEMO", "1")
+    assert list(service.data_sources("AAPL")["routes"]) == ["SPY", "QQQ", "SPX", "NDX"]
+
+
 # ---------------------------------------------------------------- pre-release audit fixes (2026-12-02)
 
 def test_own_keys_never_take_the_shared_apps_signin_file_or_callback(monkeypatch, tmp_path):

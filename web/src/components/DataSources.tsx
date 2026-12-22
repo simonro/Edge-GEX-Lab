@@ -17,7 +17,17 @@ const CHOICE_TITLE: Record<string, string> = {
   alpaca: "Always Alpaca, even with Schwab connected",
 };
 
-function SourcePicker({ ticker, data, onChange }: { ticker: string; data: Sources; onChange: (d: Sources) => void }) {
+function SourcePicker({
+  ticker,
+  screen,
+  data,
+  onChange,
+}: {
+  ticker: string;
+  screen?: string;
+  data: Sources;
+  onChange: (d: Sources, screen?: string) => void;
+}) {
   const c = data.choices?.[ticker];
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -27,7 +37,8 @@ function SourcePicker({ ticker, data, onChange }: { ticker: string; data: Source
     setBusy(true);
     setErr(null);
     try {
-      onChange(await api.setSourcePref(ticker, v));
+      const sent = screen;
+      onChange(await api.setSourcePref(ticker, v, sent), sent);
       window.dispatchEvent(new CustomEvent(SOURCE_CHANGED_EVENT, { detail: ticker }));
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
@@ -241,12 +252,17 @@ export function SourcesDrawer({
   data,
   error,
   onChange,
+  screen,
 }: {
   open: boolean;
   onClose: () => void;
   data: Sources | null;
   error: Error | null;
-  onChange: (d: Sources) => void;
+  /** sent: the screen ticker a pick was made with. The Schwab sign-in sends none, so on the Live map App reads the
+   *  sources again (the sign-in answer has no stock row). */
+  onChange: (d: Sources, sent?: string) => void;
+  /** The ticker on screen: a stock gets its own row, kept after a pick. */
+  screen?: string;
 }) {
   return (
     <Drawer open={open} onClose={onClose} title="Data sources">
@@ -263,7 +279,7 @@ export function SourcesDrawer({
                     <th scope="row">{t}</th>
                     <td>{src ? SOURCE_NAME[src] ?? src : "No source: set one up below"}</td>
                     <td className="routes-pick">
-                      <SourcePicker ticker={t} data={data} onChange={onChange} />
+                      <SourcePicker ticker={t} screen={screen} data={data} onChange={onChange} />
                     </td>
                   </tr>
                 ))}
@@ -271,8 +287,9 @@ export function SourcesDrawer({
             </table>
             {data.choices && Object.keys(data.choices).length > 0 && (
               <p className="source-note">
-                Pick a source where a ticker has two. Auto uses Schwab while it is connected. The choice is saved by the
-                lab, so every browser sees the same map.
+                Pick a source where a ticker has two. Auto uses Schwab while it is connected. A stock you open gets its
+                own row here, and a stock set to Schwab or Alpaca stays listed. The choice is saved by the lab, so every
+                browser sees the same map.
               </p>
             )}
             <p>

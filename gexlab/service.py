@@ -968,7 +968,7 @@ def set_source_pref(ticker: str, value: str) -> None:
     ticker, value = ticker.upper(), (value or "").lower()
     if value != "auto" and value not in source_choices(ticker):
         raise SourceError(f"{ticker} has no source choice {value!r}", status=400)
-    prefs = {k: v for k, v in _read_prefs().items() if k != ticker}
+    prefs = {k: v for k, v in _read_prefs().items() if str(k).upper() != ticker}   # a hand-edited "aapl" too
     if value != "auto":
         prefs[ticker] = value
     path = Path(config.SOURCE_PREFS_FILE)
@@ -1002,7 +1002,7 @@ def _use_schwab(ticker: str) -> tuple[bool, str | None]:
 
 
 def _active_source(ticker: str, schwab_on: bool) -> str | None:
-    """Which source the live map uses for a pinned ticker right now (None: nothing can serve it)."""
+    """Which source the live map uses for a ticker right now (None: nothing can serve it)."""
     if config.is_demo():
         return "demo"
     if (schwab_on and config.schwab_serves(ticker) and source_pref(ticker) != "alpaca"
@@ -1013,8 +1013,40 @@ def _active_source(ticker: str, schwab_on: bool) -> str | None:
     return "alpaca" if load_credentials() is not None else None
 
 
-def data_sources() -> dict:
-    """Every data source, its state, what it powers and how to connect it. Never calls a vendor."""
+_SAVED_ROWS_MAX = 20    # saved stocks listed in the panel; more still work, they just are not listed
+
+
+def _clean_ticker(t: object) -> str | None:
+    """A ticker as the API accepts it (letters, digits, one dot class share), uppercase; None for anything else."""
+    t = str(t or "").strip().upper()
+    return t if t and len(t) <= 10 and t.replace(".", "").isalnum() else None
+
+
+def _route_tickers(extra: tuple[str | None, ...]) -> list[str]:
+    """Rows in the panel's Right now table: the pinned chips, then any stock with a saved choice (so it can be set
+    back to Auto), then the extra tickers (on screen, just changed) that are stocks with a choice. Keys a hand edit
+    left in the prefs file (lowercase, junk, a value with no source) are skipped: they read as Auto and could never
+    be reset from the panel."""
+    out = list(config.PINNED_TICKERS)
+    if config.is_demo():
+        return out
+    saved = 0
+    for k, v in sorted(_read_prefs().items(), key=lambda kv: str(kv[0])):
+        t = _clean_ticker(k)
+        if t != k or t in out or v not in source_choices(t) or saved >= _SAVED_ROWS_MAX:
+            continue
+        out.append(t)
+        saved += 1
+    for x in extra:
+        x = _clean_ticker(x)
+        if x and x not in out and source_choices(x):
+            out.append(x)
+    return out
+
+
+def data_sources(*extra: str | None) -> dict:
+    """Every data source, its state, what it powers and how to connect it. Never calls a vendor. extra: the ticker on
+    screen (and one just changed); a stock gets its own row and source picker."""
     demo = config.is_demo()
     sch = schwab.status()
     schwab_on = sch["state"] in ("connected", "expiring", "error")    # signed in; "error" = one ticker cooling down
@@ -1050,9 +1082,11 @@ def data_sources() -> dict:
         r["setup"] = SOURCE_SETUP[r["id"]]
         if demo:
             r["state"], r["detail"] = "demo", "Demo mode: synthetic fixtures, no source is called."
-    routes = {t: _active_source(t, schwab_on and not demo) for t in config.PINNED_TICKERS}
+    # Stocks get rows only once Schwab is set up: without it a stock has one source and nothing to pick.
+    tickers = _route_tickers(extra if sch["state"] not in ("off", "not_installed", "no_keys") else ())
+    routes = {t: _active_source(t, schwab_on and not demo) for t in tickers}
     choices = {} if demo else {t: {"value": source_pref(t), "options": ["auto", *source_choices(t)]}
-                               for t in config.PINNED_TICKERS if source_choices(t)}
+                               for t in tickers if source_choices(t)}
     return {"sources": rows, "routes": routes, "choices": choices,
             "schwab_signin": {"available": sch["state"] not in ("off", "not_installed", "no_keys"),
                               "local_only": True}}

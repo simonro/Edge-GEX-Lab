@@ -58,24 +58,35 @@ def health():
 
 
 @app.get("/api/sources")
-def sources():
-    """Data sources: state, what each powers, setup steps, and which source each pinned ticker uses now."""
-    return service.data_sources()
+def sources(ticker: str | None = None):
+    """Data sources: state, what each powers, setup steps, and which source each pinned ticker uses now. ticker: the
+    one on screen; a stock gets its own row and picker."""
+    try:
+        extra = _ticker(ticker) if ticker else None
+    except HTTPException:               # a bad ticker in the URL must not take the whole panel down
+        extra = None
+    return service.data_sources(extra)
 
 
 class SourcePref(BaseModel):
     ticker: str
     source: str
+    screen: str | None = None      # the ticker on screen, so its row stays in the answer
 
 
 @app.post("/api/sources/pref")
 def source_pref(body: SourcePref):
-    """Pick the live map's source for a ticker with a choice (SPX: auto, schwab, alpaca). JSON only."""
+    """Pick the live map's source for a ticker with a choice (SPX, SPY, QQQ or a stock: auto, schwab, alpaca). JSON only."""
     try:
-        service.set_source_pref(_ticker(body.ticker), body.source)
+        t = _ticker(body.ticker)
+        service.set_source_pref(t, body.source)
     except SourceError as e:
         raise HTTPException(e.status or 400, str(e))
-    return service.data_sources()
+    try:
+        screen = _ticker(body.screen) if body.screen else None
+    except HTTPException:
+        screen = None
+    return service.data_sources(t, screen)  # both rows stay listed (and in place), even after going back to Auto
 
 
 class SchwabLogin(BaseModel):
