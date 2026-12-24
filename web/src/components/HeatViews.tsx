@@ -313,39 +313,82 @@ function Empty({ text, height }: { text: string; height: number }) {
 
 // ---------------------------------------------------------------- Board
 
+type BoardMetric = "gex" | "vex" | "align";
 type BoardKind = "net" | "call" | "put";
+type AlignState = "aligned_pos" | "aligned_neg" | "diverged" | "neutral";
+
+const ALIGN_META: Record<AlignState, { short: string; label: string; cls: string }> = {
+  aligned_pos: { short: "+/+", label: "aligned +/+", cls: "hb-align hb-align-pos" },
+  aligned_neg: { short: "-/-", label: "aligned -/-", cls: "hb-align hb-align-neg" },
+  diverged: { short: "Div", label: "diverged", cls: "hb-align hb-align-div" },
+  neutral: { short: "Neu", label: "neutral", cls: "hb-align hb-align-neu" },
+};
+
+function classifyAlign(gVal: number, vVal: number, gMax: number, vMax: number, relFloor: number): AlignState {
+  if (gMax <= 0 || vMax <= 0 || Math.abs(gVal) < gMax * relFloor || Math.abs(vVal) < vMax * relFloor) {
+    return "neutral";
+  }
+  if (gVal > 0 && vVal > 0) return "aligned_pos";
+  if (gVal < 0 && vVal < 0) return "aligned_neg";
+  return "diverged";
+}
 
 export function HeatBoard({ d, fut, height, selected }: { d: HeatMap; fut?: FutConv | null; height: number; selected: string[] }) {
+  const [metric, setMetric] = useState<BoardMetric>("gex");
   const [kind, setKind] = useState<BoardKind>("net");
   const exps = d.expiries ?? [];
+  const relFloor = d.align_rel_floor ?? 0.02;
+  const minTHours = d.vex_min_t_hours ?? 0.5;
+  const gNetCells = useMemo(
+    () => d.strikes.map((_, i) => exps.map((e) => (e.call[i] ?? 0) + (e.put[i] ?? 0))),
+    [d.strikes, exps],
+  );
+  const vNetCells = useMemo(
+    () => d.strikes.map((_, i) => exps.map((e) => (e.vex_call?.[i] ?? 0) + (e.vex_put?.[i] ?? 0))),
+    [d.strikes, exps],
+  );
+  const gNetRows = useMemo(() => gNetCells.map((r) => r.reduce((a, b) => a + b, 0)), [gNetCells]);
+  const vNetRows = useMemo(() => vNetCells.map((r) => r.reduce((a, b) => a + b, 0)), [vNetCells]);
+  const gNetMax = absMax(gNetCells);
+  const vNetMax = absMax(vNetCells);
+  const gNetRowMax = absMax([gNetRows]);
+  const vNetRowMax = absMax([vNetRows]);
   const cells = useMemo(
     () =>
       d.strikes.map((_, i) =>
         exps.map((e) => {
+          if (metric === "vex") {
+            const c = e.vex_call?.[i] ?? 0;
+            const p = e.vex_put?.[i] ?? 0;
+            return kind === "net" ? c + p : kind === "call" ? c : p;
+          }
           const c = e.call[i] ?? 0;
           const p = e.put[i] ?? 0;
           return kind === "net" ? c + p : kind === "call" ? c : p;
         }),
       ),
-    [d, kind, exps],
+    [d.strikes, exps, metric, kind],
   );
   const net = cells.map((r) => r.reduce((a, b) => a + b, 0));
   const max = absMax(cells);
   const nmax = absMax([net]);
   let bi = -1, bj = -1, best = 0;
-  cells.forEach((r, i) => r.forEach((v, j) => {
-    if (Math.abs(v) > best) {
-      best = Math.abs(v);
-      bi = i;
-      bj = j;
-    }
-  }));
+  if (metric !== "align") {
+    cells.forEach((r, i) => r.forEach((v, j) => {
+      if (Math.abs(v) > best) {
+        best = Math.abs(v);
+        bi = i;
+        bj = j;
+      }
+    }));
+  }
   const spotIdx = d.strikes.findIndex((k) => k <= d.spot);
   const today = isoNy.format(new Date(d.as_of));
   // The walls follow the selected expiries while the rows show every expiry, so each badge names what it covers.
   const sel = exps.filter((e) => selected.includes(e.expiry)).map((e) => `${Number(e.expiry.slice(5, 7))}/${Number(e.expiry.slice(8))}`);
   const scope = sel.length === exps.length ? "all" : sel.length === 1 ? sel[0] : `${sel.length} exp`;
   const scopeTitle = `for ${sel.join(", ")}`;
+  const refSuffix = metric === "gex" ? "" : " (GEX structural reference)";
   const boxRef = useRef<HTMLDivElement>(null);
   const centered = useRef<string>("");
   useEffect(() => {
@@ -360,14 +403,35 @@ export function HeatBoard({ d, fut, height, selected }: { d: HeatMap; fut?: FutC
   return (
     <div className="heat-board" ref={boxRef} style={{ maxHeight: height }}>
       <div className="heat-sub">
-        <div className="seg" role="group" aria-label="Board values">
-          {(["net", "call", "put"] as BoardKind[]).map((k) => (
-            <button key={k} type="button" aria-pressed={kind === k} onClick={() => setKind(k)}>
-              {k === "net" ? "Net" : k === "call" ? "Calls" : "Puts"}
+        <div className="seg" role="group" aria-label="Board metric">
+          {(["gex", "vex", "align"] as BoardMetric[]).map((m) => (
+            <button key={m} type="button" aria-pressed={metric === m} onClick={() => setMetric(m)}>
+              {m === "gex" ? "GEX" : m === "vex" ? "VEX" : "Align"}
             </button>
           ))}
         </div>
-        <span className="muted">Every expiry in the 0 to 7 day window. Largest cell outlined. Color scale: the largest cell on screen.</span>
+        {metric !== "align" && (
+          <div className="seg" role="group" aria-label="Board values">
+            {(["net", "call", "put"] as BoardKind[]).map((k) => (
+              <button key={k} type="button" aria-pressed={kind === k} onClick={() => setKind(k)}>
+                {k === "net" ? "Net" : k === "call" ? "Calls" : "Puts"}
+              </button>
+            ))}
+          </div>
+        )}
+        {metric === "gex" ? (
+          <span className="muted">Every expiry in the 0 to 7 day window. Largest cell outlined. Color scale: the largest cell on screen.</span>
+        ) : metric === "vex" ? (
+          <span className="muted">USD per +1 vol pt (+0.01 IV), calls +, puts -. T &lt; {minTHours}h clamped to 0. Largest cell outlined.</span>
+        ) : (
+          <span className="hb-align-key" aria-label="Align legend">
+            <span><i className="hb-sw pos" />+/+</span>
+            <span><i className="hb-sw neg" />-/-</span>
+            <span><i className="hb-sw div" />Div</span>
+            <span><i className="hb-sw neu" />Neu</span>
+            <span>(floor: {Math.round(relFloor * 100)}% of max |GEX| / |VEX|)</span>
+          </span>
+        )}
       </div>
       <table>
         <thead>
@@ -395,11 +459,13 @@ export function HeatBoard({ d, fut, height, selected }: { d: HeatMap; fut?: FutC
             const pg = L.put_wall_gex != null ? ` ${gex(L.put_wall_gex)}` : "";
             if (k === L.call_wall && k === L.put_wall) {
               // Both walls on one strike: the largest call and put GEX cancel in the Net column, so show both sides.
-              labels.push([`CALL + PUT WALL ${scope}${cg}${pg ? " /" + pg : ""}`, "cpw", `Largest call GEX and largest put GEX ${scopeTitle}. They offset in the Net column.`]);
+              labels.push([`CALL + PUT WALL ${scope}${cg}${pg ? " /" + pg : ""}`, "cpw", `Largest call GEX and largest put GEX ${scopeTitle}. They offset in the Net column.${refSuffix}`]);
             } else {
-              if (k === L.call_wall) labels.push([`CALL WALL ${scope}${cg}`, "cw", `Largest call GEX ${scopeTitle}`]);
-              if (k === L.put_wall) labels.push([`PUT WALL ${scope}${pg}`, "pw", `Largest put GEX ${scopeTitle}`]);
+              if (k === L.call_wall) labels.push([`CALL WALL ${scope}${cg}`, "cw", `Largest call GEX ${scopeTitle}${refSuffix}`]);
+              if (k === L.put_wall) labels.push([`PUT WALL ${scope}${pg}`, "pw", `Largest put GEX ${scopeTitle}${refSuffix}`]);
             }
+            const rowAlign = classifyAlign(gNetRows[i], vNetRows[i], gNetRowMax, vNetRowMax, relFloor);
+            const rowMeta = ALIGN_META[rowAlign];
             return (
               <tr key={k} className={i === spotIdx ? "spot" : ""}>
                 <td className="k">
@@ -409,14 +475,46 @@ export function HeatBoard({ d, fut, height, selected }: { d: HeatMap; fut?: FutC
                   ))}
                   {i === spotIdx && <span className="hb-lbl sp">SPOT {levelText(d.spot, fut, 2)}</span>}
                 </td>
-                {cells[i].map((v, j) => (
-                  <td key={j} className={i === bi && j === bj ? "max" : ""} style={{ background: heatColor(v, max, 0.85) }} title={`${fmtStrike(k)} ${exps[j].expiry}: net ${gex((exps[j].call[i] ?? 0) + (exps[j].put[i] ?? 0))} (calls ${gex(exps[j].call[i])}, puts ${gex(exps[j].put[i])})`}>
-                    {gex(v)}
+                {cells[i].map((v, j) => {
+                  const e = exps[j];
+                  const gCall = e.call[i];
+                  const gPut = e.put[i];
+                  const gNet = gNetCells[i][j];
+                  const vCall = e.vex_call?.[i] ?? 0;
+                  const vPut = e.vex_put?.[i] ?? 0;
+                  const vNet = vNetCells[i][j];
+                  const clamped = Boolean(e.vex_clamped?.[i]);
+                  const align = classifyAlign(gNet, vNet, gNetMax, vNetMax, relFloor);
+                  const meta = ALIGN_META[align];
+                  const tip = metric === "gex"
+                    ? `${fmtStrike(k)} ${e.expiry}: net ${gex(gNet)} (calls ${gex(gCall)}, puts ${gex(gPut)})`
+                    : `${fmtStrike(k)} ${e.expiry}: GEX ${gex(gNet)} | VEX ${gex(vNet)} (calls ${gex(vCall)}, puts ${gex(vPut)}) | ${meta.label}${clamped ? ` (0DTE clamped: T < ${minTHours}h)` : ""}`;
+                  if (metric === "align") {
+                    return (
+                      <td key={j} className={meta.cls} title={tip}>
+                        {meta.short}
+                      </td>
+                    );
+                  }
+                  return (
+                    <td key={j} className={i === bi && j === bj ? "max" : ""} style={{ background: heatColor(v, max, 0.85) }} title={tip}>
+                      {gex(v)}
+                    </td>
+                  );
+                })}
+                {metric === "align" ? (
+                  <td className={`net ${rowMeta.cls}`} title={`${fmtStrike(k)} Net all: GEX ${gex(gNetRows[i])} | VEX ${gex(vNetRows[i])} | ${rowMeta.label}`}>
+                    {rowMeta.short}
                   </td>
-                ))}
-                <td className="net" style={{ background: heatColor(net[i], nmax, 0.85) }}>
-                  {gex(net[i])}
-                </td>
+                ) : (
+                  <td
+                    className="net"
+                    style={{ background: heatColor(net[i], nmax, 0.85) }}
+                    title={metric === "vex" ? `${fmtStrike(k)} Net all: GEX ${gex(gNetRows[i])} | VEX ${gex(vNetRows[i])} | ${rowMeta.label}` : undefined}
+                  >
+                    {gex(net[i])}
+                  </td>
+                )}
               </tr>
             );
           })}
@@ -942,6 +1040,11 @@ export function HeatPanel({ ticker, view, positions, setPositions, expiries, ran
         {view === "board" && (
           <p>
             <b>Walls:</b> the strike with the most call GEX (call wall) or put GEX (put wall) in the expiries selected above, the same as the Map. Cells show calls minus puts, so a call wall can sit on a negative row when the puts there are bigger. Hover a cell for the split.
+          </p>
+        )}
+        {view === "board" && (
+          <p>
+            <b>VEX / Align:</b> VEX is dealer vanna exposure in USD per +1 vol point (+0.01 IV move, calls +, puts -) using the same positions and multiplier as GEX. Contracts with less than {d?.vex_min_t_hours ?? 0.5}h to settlement are clamped to 0 to avoid 0DTE spikes (noted in cell tooltips). Align compares net GEX and net VEX signs; cells below {Math.round((d?.align_rel_floor ?? 0.02) * 100)}% of peak |GEX| or |VEX| are labeled neutral. Wall badges always mark GEX structural reference levels.
           </p>
         )}
         {view === "session" && d?.modeled_allowed === false && (
