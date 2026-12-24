@@ -139,6 +139,44 @@ def values(book: Book, spot: float, at_s: float, mode: str) -> tuple[np.ndarray,
     return pos * g * spot * spot * 0.01, pos * ch * spot / HOURS_PER_YEAR
 
 
+def vex_values(book: Book, spot: float, at_s: float, mode: str) -> tuple[np.ndarray, np.ndarray]:
+    """Per contract dealer VEX ($ per +1 vol point) and clamped flag (0 < T < VEX_MIN_T_H).
+
+    Isolated from greeks()/values() so core GEX and charm math stay untouched. Uses r = q = 0
+    vanna = -phi(d1) * d2 / sigma, identical for calls and puts, with sign (+1 call, -1 put).
+    """
+    T = (book.settle_s - at_s) / SECONDS_PER_YEAR
+    min_t = config.VEX_MIN_T_H / HOURS_PER_YEAR
+    clamped = np.isfinite(T) & (T > 0.0) & (T < min_t)
+    K = book.K.astype(float)
+    iv = book.iv.astype(float)
+    ok = (np.isfinite(T) & np.isfinite(K) & np.isfinite(iv)
+          & (spot > 0.0) & (K > 0.0) & (T >= min_t)
+          & (iv >= config.IV_MIN) & (iv <= config.IV_MAX))
+    Ts = np.where(ok, T, 1.0)
+    Ks = np.where(ok, K, spot if spot > 0.0 else 1.0)
+    ivs = np.where(ok, iv, 0.2)
+    sst = ivs * np.sqrt(Ts)
+    d1 = (math.log(spot) - np.log(Ks) + 0.5 * ivs * ivs * Ts) / sst if spot > 0.0 else np.zeros_like(Ts)
+    d2 = d1 - sst
+    va = np.where(ok, -_INV_SQRT_2PI * np.exp(-0.5 * d1 * d1) * (d2 / ivs), 0.0)
+    va = np.where(np.isfinite(va), va, 0.0)
+    pos = book.positions(mode).astype(float) * book.sign
+    return pos * va * spot * 0.01, clamped
+
+
+def _any_per_strike(book: Book, flags: np.ndarray, strikes: list[float]) -> list[bool]:
+    """True at a strike when any contract mapped to it has its flag set."""
+    if not strikes:
+        return []
+    pos = {k: i for i, k in enumerate(strikes)}
+    out = np.zeros(len(strikes), dtype=bool)
+    idx = np.array([pos.get(float(k), -1) for k in book.K], dtype=int)
+    ok = idx >= 0
+    np.logical_or.at(out, idx[ok], flags[ok])
+    return out.tolist()
+
+
 def charm_per_year(spot: float, K: float, T: float, iv: float) -> float:
     """dDelta/dt per year for r = q = 0 (call and put alike), no floor. Tests compare it with a finite difference."""
     sst = iv * math.sqrt(T)
@@ -683,13 +721,18 @@ def _board(book: Book, spot: float, at_s: float, mode: str, range_pct: float, ex
     strikes = _strikes(book, spot, range_pct)
     g, _ = values(book, spot, at_s, mode)
     calls, puts = g * (book.sign > 0), g * (book.sign < 0)
+    vx, v_clamped = vex_values(book, spot, at_s, mode)
+    v_calls, v_puts = vx * (book.sign > 0), vx * (book.sign < 0)
     cols = []
     for i, e in enumerate(book.expiries):
         m = book.exp == i
         sub = book.subset(m)
         cols.append({"expiry": e,
                      "call": _round(per_strike(sub, calls[m], strikes)),
-                     "put": _round(per_strike(sub, puts[m], strikes))})
+                     "put": _round(per_strike(sub, puts[m], strikes)),
+                     "vex_call": _round(per_strike(sub, v_calls[m], strikes)),
+                     "vex_put": _round(per_strike(sub, v_puts[m], strikes)),
+                     "vex_clamped": _any_per_strike(sub, v_clamped[m], strikes)})
     sel = book.only(exp_set)
     gs, _ = values(sel, spot, at_s, mode)
     cw, pw = walls_cp(sel, gs, spot)
@@ -699,6 +742,8 @@ def _board(book: Book, spot: float, at_s: float, mode: str, range_pct: float, ex
     cw_g = float(gs[(sel.sign > 0) & (k == cw)].sum()) if cw is not None else None
     pw_g = float(gs[(sel.sign < 0) & (k == pw)].sum()) if pw is not None else None
     return {"strikes": strikes, "expiries": cols,
+            "vex_min_t_hours": config.VEX_MIN_T_H,
+            "align_rel_floor": config.NEUTRAL_FRAC,
             "levels": {"call_wall": cw, "put_wall": pw, "flip": flip_of(sel, spot, at_s, mode, grid=grid),
                        "call_wall_gex": _round([cw_g])[0] if cw_g is not None else None,
                        "put_wall_gex": _round([pw_g])[0] if pw_g is not None else None}}

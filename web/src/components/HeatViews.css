@@ -26,5 +26,17 @@
 .hb-lbl.pw { background: #ff8ae2; color: #000; }
 .hb-lbl.cpw { background: linear-gradient(90deg, #2fe6ff, #ff8ae2); color: #000; }
 .hb-lbl.sp { background: #fff; color: #000; }
+.hb-align-key { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--muted); font-size: 11px; }
+.hb-align-key span { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.hb-sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; }
+.hb-sw.pos { background: rgba(34, 197, 94, 0.38); border: 1px solid rgba(74, 222, 128, 0.45); }
+.hb-sw.neg { background: rgba(168, 85, 247, 0.4); border: 1px solid rgba(192, 132, 252, 0.45); }
+.hb-sw.div { background: rgba(245, 158, 11, 0.38); border: 1px solid rgba(251, 191, 36, 0.45); }
+.hb-sw.neu { background: rgba(148, 163, 184, 0.14); border: 1px solid rgba(148, 163, 184, 0.3); }
+.heat-board td.hb-align { text-align: center; font-weight: 600; font-size: 10.5px; }
+.heat-board td.hb-align-pos { background: rgba(34, 197, 94, 0.22); color: #86efac; }
+.heat-board td.hb-align-neg { background: rgba(168, 85, 247, 0.24); color: #d8b4fe; }
+.heat-board td.hb-align-div { background: rgba(245, 158, 11, 0.22); color: #fcd34d; }
+.heat-board td.hb-align-neu { background: rgba(148, 163, 184, 0.08); color: var(--muted-2, #7a7686); }
 .chart-notes p.warn { color: var(--amber, #c9a25e); }
 .view-tabs { margin-bottom: 8px; }
