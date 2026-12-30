@@ -2,6 +2,8 @@ import { Component, useCallback, useEffect, useState, type ReactNode } from "rea
 import { API_HOST, MOCK, api } from "./api/client";
 import { DemoContext, MetaContext, PresentContext, type TopMeta } from "./components/ui";
 import UpdateBanner from "./components/UpdateBanner";
+import { SourcesBadge, SourcesBanner, SourcesDrawer, useOpenSourcesEvent } from "./components/DataSources";
+import type { DataSources } from "./api/types";
 import { useAsync, useHashRoute } from "./lib/hooks";
 import LiveMap from "./screens/LiveMap";
 
@@ -93,6 +95,26 @@ export default function App() {
   const demo = MOCK || health.data?.demo === true;
   const [present, togglePresent] = usePresentMode();
 
+  // Data sources: read at start and every 5 minutes (the Schwab countdown), and again whenever the panel opens.
+  const sources = useAsync(() => api.sources(), []);
+  const [srcOverride, setSrcOverride] = useState<DataSources | null>(null);
+  const srcData = srcOverride ?? sources.data;
+  const [srcOpen, setSrcOpen] = useState(false);
+  const reloadSources = sources.reload;
+  const openSources = useCallback(() => {
+    setSrcOverride(null);
+    reloadSources();
+    setSrcOpen(true);
+  }, [reloadSources]);
+  useOpenSourcesEvent(openSources);
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setSrcOverride(null); // the sign-in answer is a snapshot; the next read replaces it
+      reloadSources();
+    }, 5 * 60 * 1000);
+    return () => window.clearInterval(id);
+  }, [reloadSources]);
+
   // No ticker in the URL: SPY. Since Cboe blocked its free feed (2026-11-20) every map needs Alpaca keys, so a
   // keyless install opens on SPY and its error says where the keys go.
   const ticker = (params.get("ticker") || "SPY").toUpperCase();
@@ -121,6 +143,7 @@ export default function App() {
                 ))}
               </nav>
               <div className="meta">{meta.node}</div>
+              <SourcesBadge data={srcData} onOpen={openSources} />
               <button
                 type="button"
                 className={`chip present-btn ${present ? "on" : ""}`}
@@ -135,6 +158,14 @@ export default function App() {
 
             <main className="main">
               <UpdateBanner hidden={present} />
+              <SourcesBanner data={srcData} hidden={present} onOpen={openSources} />
+              <SourcesDrawer
+                open={srcOpen}
+                onClose={() => setSrcOpen(false)}
+                data={srcData}
+                error={sources.error}
+                onChange={setSrcOverride}
+              />
               <Boundary resetKey={route}>
                 {route === "/live" && !awaitingDefault && <LiveMap key="live" initialTicker={ticker} onTicker={setTicker} />}
               </Boundary>

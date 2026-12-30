@@ -19,11 +19,10 @@ see where option gamma sits without paying for a GEX service.
 - **Market data you control.** Your own Alpaca keys (the free plan works). REST only, rate capped.
 - **Free and MIT licensed.** No paid tier.
 
-> **Nov 20, 2026: Cboe now blocks apps from its free delayed quotes.** SPX comes from Alpaca since
-> v1.3.0 (live, from your keys). NDX has no other free source, so its map is unavailable; QQQ tracks the
-> same index. The Futures view works for SPX and SPY (/ES) and is unavailable for NDX and QQQ (/NQ).
-> Open interest now comes straight from OCC, the clearing house (v1.3.1, fixed for SPY and QQQ in v1.3.2).
-> See [SPX on Alpaca](#spx-on-alpaca).
+> **New in v1.6.0: heatmaps.** Four new views sit beside the Map: **Board** (strike by expiry), **Session** (strike by
+> minute with candles), **Profiles** (GEX and charm now against 15, 30 and 60 minutes ago) and **Price pane** (candles
+> beside the GEX bars). A switch reads every view, the Map included, from open interest alone or from open interest
+> plus today's traded volume. See [Heat views](#heat-views).
 
 **[Quick start](#quick-start)** · **[Releases](https://github.com/simonro/Edge-GEX-Lab/releases)** · **[Privacy](#privacy-and-your-data)**
 
@@ -46,12 +45,17 @@ listens on `127.0.0.1` only.
 ### What stays local
 
 - Your Alpaca keys, in `.env` next to this README. They are read, never copied or logged.
+- Optional Schwab keys, in the same `.env`, and the Schwab sign-in in `~/.schwabdev/edge-gex-lab.db`
+  (or, when the keys come from Edge Trader's `.env` through `SCHWAB_ENV_FILE`, the sign-in that app already
+  keeps in `~/.schwabdev/tokens.db`; `SCHWAB_TOKENS_DB` moves it).
 - Small caches (option chains, the exchange calendar, daily volume) in `data/`, which is not part of
   the repo.
+- Today's minutes for the [heat views](#heat-views), in `data/cache/heat/`: implied volatility and traded volume
+  by contract for the tickers you open, about 14 MB for a full SPX day. Only the latest session is kept.
 
 ### External services
 
-**Alpaca** (your account, REST only): stock trades and daily bars for the spot price and volume, option
+**Alpaca** (your account, REST only): stock trades, daily bars and one-minute bars for the spot price, volume and candles, option
 contracts and option quotes, SPX included. It receives your API keys and the tickers you open. It never receives an
 order: the app calls no trading endpoint and never opens a websocket.
 
@@ -61,9 +65,15 @@ you open and the app's name and version. Downloaded at most once per ticker per 
 allow no commercial use; you download it yourself, for personal research. If OCC is unavailable the
 map falls back to Alpaca open interest and says so.
 
-**Cboe delayed quotes** (public, no account): the NDX option chain, from `cdn.cboe.com`. It receives the
-ticker you open. Since Nov 20, 2026 Cboe answers these requests with a block page, so NDX is
-unavailable. The app does not try to get around the block. Cboe's site terms restrict automated use of these pages: you fetch them yourself, for
+**Schwab** (optional, your account, REST only): only when you set Schwab keys and sign in. Real-time
+option chains for SPX, NDX, SPY, QQQ and any optionable stock, plus one-minute prices (index candles, and a
+stock's regular-session close while the market is closed), from `api.schwabapi.com`, plus the sign-in itself.
+It receives your app key, your sign-in and the tickers you open. The app reads market data only: it calls no account or trading
+endpoint and never opens Schwab's streamer.
+
+**Cboe delayed quotes** (public, no account): the NDX option chain when Schwab is not connected, from
+`cdn.cboe.com`. It receives the ticker you open. Since Nov 20, 2026 Cboe answers these requests with a
+block page, so NDX needs Schwab. The app does not try to get around the block. Cboe's site terms restrict automated use of these pages: you fetch them yourself, for
 personal research, at your own risk. Do not redistribute the data.
 
 **Your local `claude` CLI** (optional): only when you press "Explain this map". It receives the
@@ -75,6 +85,11 @@ this repo's latest release. GitHub sees your IP address and the app version, not
 tickers, no settings. If a newer version exists, a banner on the page and a line in the `launch.bat`
 window link to the release notes; nothing is downloaded or installed. It is silent when you are
 offline, demo mode never checks, and `set GEXLAB_NO_UPDATE_CHECK=1` before `launch.bat` turns it off.
+
+**Voice alerts** (optional, off by default): the browser speaks them with a voice you pick. Edge's
+"Online (Natural)" and Chrome's "Google" voices send the spoken line (for example "S P X crossed above the
+gamma flip, 7,285.") to Microsoft or Google to be read aloud; the Windows voices stay on your computer. The
+menu says which kind you picked.
 
 ### API keys
 
@@ -89,6 +104,8 @@ caches or screenshots with your account details.
   search stay as one-click chips beside the search box (the last 6, kept in your browser).
 - **Net GEX size**: net and gross GEX per 1% move and per typical day (14-session ATR), as a share of
   the ticker's 20-day average dollar volume. Indexes show none: their hedging trades mostly in futures.
+- **Heat views**: Board, Session, Profiles and Price pane, four more ways to look at the same GEX, with candles.
+  See [Heat views](#heat-views).
 - **Trade guidance**: the environment (trend in negative gamma, mean reversion in positive gamma, mixed
   when influence is low), levels to watch with distance from spot, 2 to 4 scenarios with entry, stop
   and map-level targets (reward at least equal to risk), what would change the picture, and the
@@ -118,14 +135,26 @@ advice.
 
 ## Quick start
 
-Requirements: [Python 3.11 or newer](https://www.python.org/downloads/), [Node.js LTS](https://nodejs.org/),
-and an [Alpaca](https://alpaca.markets/) account for its free API keys (every map needs them).
+Requirements: Windows 10 or 11 and an [Alpaca](https://alpaca.markets/) account for its free API keys
+(every map needs them). The installer gets Python for you if it is missing.
 
-**Windows, two steps:** download or clone the repo, then double-click
+**Windows, one double-click:**
 
-1. `setup.bat`, once. It installs everything, builds the web page and creates `.env` for your keys.
-   Open `.env` and paste your Alpaca key and secret.
-2. `launch.bat`, every time. It opens http://127.0.0.1:8240.
+1. Download `Edge-GEX-Lab-vX.Y.Z.zip` from the [latest release](https://github.com/simonro/Edge-GEX-Lab/releases/latest)
+   (the zip under Assets, not "Source code": it has the web page prebuilt, so no Node.js is needed) and unzip it.
+2. Double-click `install.bat`. If Python 3.11 or newer is missing it asks, then installs Python 3.13 with
+   winget. It sets everything up, creates `.env` for your keys, puts an **Edge GEX Lab** shortcut on
+   your desktop and opens http://127.0.0.1:8240.
+3. Open `.env` in that folder and paste your Alpaca key and secret, then close the app window and start
+   it again from the desktop shortcut. Next time the shortcut is all you need.
+
+Extract the zip first (right-click, Extract All): `install.bat` cannot run from inside it. If Windows warns
+about a file from the internet, right-click the zip, open Properties, tick Unblock, then extract it again.
+On a work computer, a policy that blocks PowerShell scripts stops the installer: use the manual setup below. Run `install.bat` again any time: finished steps are skipped. `install.bat /nolaunch`
+sets up without starting the app, and `GEXLAB_NO_SHORTCUT=1` skips the desktop shortcut.
+
+**From a git clone:** the same `install.bat`. A clone has no prebuilt page, so it also needs
+[Node.js LTS](https://nodejs.org/), which the installer offers to install with winget.
 
 **Try it first with no keys and no network:** `launch.bat demo` (or set `GEXLAB_DEMO=1` before
 starting the server) serves synthetic fixtures for SPY, QQQ, SPX, NDX and NVDA. Every screen carries a
@@ -148,7 +177,7 @@ in an empty folder and paste this prompt:
 ```text
 Install Edge GEX Lab on this computer from github.com/simonro/Edge-GEX-Lab. Follow the README Quick start
 exactly. First check that Python 3.11+ and Node.js LTS are installed, and if one is missing, tell me
-instead of installing it. Then run the setup, start the app and confirm http://127.0.0.1:8240 opens.
+instead of installing it. Then run the manual setup, start the app and confirm http://127.0.0.1:8240 opens.
 Do not add any API keys. Show me where the .env file is so I can paste my own Alpaca keys.
 ```
 
@@ -157,7 +186,8 @@ loads from your own data feed.
 
 **If the web build fails on Windows** with "An Application Control policy has blocked this file":
 that is Smart App Control blocking a native build helper. The project builds with the WebAssembly
-version of Rollup to avoid it, so delete `web\node_modules` and run `setup.bat` again.
+version of Rollup to avoid it, so delete `web\node_modules` and run `install.bat` again. The release zip
+skips the build entirely.
 
 ## Updating to a new release
 
@@ -165,10 +195,11 @@ Your keys (`.env`) and caches (`data/`) are not part of a release, so an update 
 When a new release is out, the app tells you with a banner at the top of the page (once a day, see
 Privacy above), linking to its release notes.
 
-**If you cloned with git:** `git pull`, then `setup.bat` (it rebuilds the page), then `launch.bat`.
+**If you cloned with git:** `git pull`, then `install.bat` (it rebuilds the page and starts the app).
 
-**If you downloaded the ZIP:** unzip the new version into a new folder, copy `.env` across, run
-`setup.bat` once, then `launch.bat`.
+**If you downloaded the zip:** unzip the new version into a new folder, copy `.env` and the `data` folder
+across (your saved maps and history live there) and run `install.bat` there. It points the desktop
+shortcut at the new folder.
 
 ## Configuration
 
@@ -177,9 +208,15 @@ Privacy above), linking to its release notes.
 | `APCA_API_KEY_ID`, `APCA_API_SECRET_KEY` | Every map: SPY, QQQ, SPX and stocks (Alpaca quotes, spot and volume). |
 | `ALPACA_MODE` | `paper` (default) or `live`: which Alpaca account the keys belong to. Market data is the same. |
 | `ALPACA_ENV_FILE` (environment variable, not `.env`) | Optional path to a `.env` file somewhere else that already holds your Alpaca keys, used instead of the `.env` next to this README. Keys set directly as environment variables win over both. |
+| `SCHWAB_APP_KEY`, `SCHWAB_APP_SECRET`, `SCHWAB_CALLBACK_URL` | Optional: real-time option chains from Schwab for every ticker (see [Data sources](#data-sources)). The callback must match your Schwab app exactly, `https://127.0.0.1` by default. |
+| `SCHWAB_ENV_FILE` (`.env` or environment variable) | Optional path to another app's `.env` that already holds Schwab keys (Edge Trader for Schwab's, for example). Used only when this `.env` sets no `SCHWAB_APP_KEY`; then the keys, callback and sign-in file all come from that file (or environment variables), never from this `.env`. |
+| `SCHWAB_TOKENS_DB` (`.env` or environment variable) | Where the Schwab sign-in lives. Default: `~/.schwabdev/edge-gex-lab.db` for keys set here, or `~/.schwabdev/tokens.db` (shared with Edge Trader) for keys from `SCHWAB_ENV_FILE`. With shared keys, set it in that app's `.env` or as an environment variable. Two different Schwab apps must never share one file: a sign-in replaces the file's only entry. |
+| `GEXLAB_SCHWAB` (environment variable, not `.env`) | `0` turns the Schwab source off even when keys are set. |
+| `GEXLAB_SCHWAB_TICKERS` (environment variable, not `.env`) | Which tickers the live map takes from Schwab: `ALL` by default, or a comma list such as `SPX,NDX` to keep the rest on Alpaca. |
 | `GEXLAB_PORT` (environment variable, not `.env`) | Port for `launch.bat` and the web dev server's proxy, 8240 by default. Example: `set GEXLAB_PORT=8250` then `launch.bat`. For the manual start, pass the same number to `--port`. |
 | `GEXLAB_NO_BROWSER` (environment variable, not `.env`) | `1` stops `launch.bat` from opening your browser. |
 | `GEXLAB_NO_UPDATE_CHECK` (environment variable, not `.env`) | `1` turns off the once-a-day check for a new release on GitHub. |
+| `GEXLAB_STRADDLE_INDICATIVE` (environment variable, not `.env`) | `1` shows the expected move on Alpaca's free indicative feed too (off by default: those quotes are delayed). |
 | `GEXLAB_DEMO` (environment variable, not `.env`) | `1` serves the synthetic demo fixtures, the same as `launch.bat demo`. |
 | `GEXLAB_RECAP_MODEL` (environment variable, not `.env`) | Optional model name passed to your `claude` CLI for "Explain this map". |
 
@@ -192,8 +229,8 @@ Privacy above), linking to its release notes.
 - **Open interest is daily and one session behind** for every tool, because OCC publishes it once a
   day. Since v1.3.1 it comes straight from OCC, joined to Alpaca's contracts by OCC symbol (before, from
   Cboe's payload, which now blocks apps). OCC prints no date, so the date is inferred: Alpaca's when the
-  numbers match Alpaca's, otherwise the session before the download day, and one session earlier for a
-  download before 07:00 ET. If OCC is unavailable the map falls back to Alpaca open interest, which
+  numbers match Alpaca's, otherwise the last session before the download day. A download before 07:00 ET
+  counts as the day before, because the new file may not be out yet. If OCC is unavailable the map falls back to Alpaca open interest, which
   usually runs one session older still, and says so. The OI date is on the map.
 - **Feeds.** Alpaca OPRA (paid) gives live quotes and the IV is solved from the mid; Alpaca's free
   indicative feed gives a modified quote with its own IV. Alpaca computes no IV for contracts that expire
@@ -204,6 +241,63 @@ Privacy above), linking to its release notes.
   The map labels which feed you are looking at.
 - **Valuation clock.** Time to expiry is measured from the quote time, and from the session close when
   the market is shut, so a weekend map is not distorted.
+
+## Data sources
+
+Click **Data sources** in the top bar to see which source serves each ticker right now, what each
+source unlocks, whether it is connected, and how to connect it.
+
+| Source | You need | Unlocks | Delay | Cost |
+|---|---|---|---|---|
+| Alpaca (required) | A free Alpaca account and its API keys | SPY, QQQ, stocks, SPX | 15 min on the free plan, real time on OPRA | Free, OPRA plan paid |
+| Schwab (optional) | A Schwab brokerage account and a Schwab developer app | Real-time SPX, NDX, SPY, QQQ and stocks | Real time | Free with the account |
+| OCC (automatic) | Nothing | Open interest for Alpaca chains | Prior session | Free |
+| Cboe (automatic) | Nothing | NDX when Schwab is off (blocked since Nov 20, 2026) | About 15 min | Free |
+
+The live map uses Schwab for every ticker whenever it is connected, and falls back to Alpaca (SPX, SPY, QQQ
+and stocks) or Cboe (NDX) when it is not, saying so on the map. SPX, SPY, QQQ and stocks have two working
+sources, so the panel has a picker for each of SPX, SPY and QQQ, plus one **Stocks** row for every other stock and
+ETF you type in: **Auto** (Schwab while connected, the default), **Schwab** or **Alpaca**. The lab saves the
+choice, and the map switches at once.
+
+With the market closed, a stock or ETF map on Schwab is priced at the regular-session close (the official
+closing price), never an after-hours trade, the same rule as the Alpaca path. Indexes have no
+after-hours trading.
+
+### Connect Schwab (optional)
+
+1. At [developer.schwab.com](https://developer.schwab.com) (a separate login from your brokerage account),
+   create an app with the **Market Data Production** product and the callback URL `https://127.0.0.1`.
+2. Wait until its status reads **Ready For Use**. "Approved - Pending" is not enough, and this can take a
+   few days.
+3. Put the app key and secret in `.env` as `SCHWAB_APP_KEY` and `SCHWAB_APP_SECRET`, then restart the lab.
+4. Open **Data sources**, click **Open Schwab sign-in**, sign in and approve the app. Schwab then sends the
+   tab to an address that does not load. That is expected: copy the whole address and paste it into the
+   panel within about 30 seconds.
+
+Schwab asks for this sign-in again every 7 days. Two days before it ends, the Data sources badge turns
+amber and a banner offers the sign-in; until you renew, every ticker uses its fallback source. For safety
+the sign-in works only from the computer that runs the lab; on a headless server, reach the lab through
+an SSH tunnel.
+
+Already use Edge Trader for Schwab? Set `SCHWAB_ENV_FILE` to its `.env` and both apps share one Schwab app
+and one weekly sign-in. Schwab chains include their own open interest: on Nov 30, 2026 it matched OCC's
+file on every one of 3,946 SPX and 4,552 NDX contracts, and the SPX walls matched the Alpaca map. NDX
+open interest is thin near the money (tens of contracts per strike), so a single large position can set
+its walls; QQQ carries most of the Nasdaq 100's option gamma.
+
+The Schwab sign-in and API calls are built on [Schwabdev](https://github.com/tylerebowers/Schwabdev) (MIT).
+The recorder and the studies never use Schwab: their sources stay fixed whatever you connect.
+
+## thinkorswim levels (TOS button)
+
+The **TOS** button next to Index / Futures copies a thinkScript study with today's 0DTE call wall, put
+wall and gamma flip. In thinkorswim open Studies, Edit studies, Create, paste it over the template, name
+it and click OK. During market hours the lab logs each level whenever it changes, so the study shows where
+each level started (cyan) and every move after that (call wall green, put wall magenta, flip yellow).
+thinkorswim cannot read outside data, so the lines do not move by themselves: click TOS again and paste
+over the study to update it. With the Futures view on, the levels come in /ES or /NQ prices. When the
+day's expected move is set, the study adds it as two dashed gray lines (EM+ and EM-).
 
 ## SPX on Alpaca
 
@@ -218,8 +312,67 @@ SPXW weeklies) with the same OCC open interest: 14 of 14 contracts checked match
   quote mid. Checked against OPRA over 4 rounds on Nov 20, 2026: the same call and put walls every
   round, net GEX within 3.5% and spot within 1.5 points. The free feed's quotes are widened, so trust
   the walls and the gamma sign more than the exact bar sizes.
-- **NDX** is not on Alpaca, so its map shows that Cboe blocks it. QQQ tracks the same index.
+- **NDX** is not on Alpaca. Connect Schwab for a real-time NDX map; without it the map shows that Cboe
+  blocks NDX. QQQ tracks the same index.
 - **Keys.** SPX now needs your Alpaca keys, like every other map.
+
+## Expected move
+
+The map draws the day's **expected move**: the price of today's at-the-money 0DTE straddle (call plus put,
+interpolated between the two strikes around spot), added to and taken from spot. The first valid value
+from 10:00 ET on is fixed for the day, so the band does not chase price; before 10:00 it shows live and
+says so. It appears as two dashed lines tagged EXPECTED MOVE, a Levels tile, and two dashed plots (EM+ and
+EM-) in the TOS study. An edge outside the chart's zoom is pinned to that border with an arrow and its real
+price. Only PM-settled contracts count, and each leg needs a fresh, tight quote, or the band is left out
+rather than guessed.
+
+It needs a real-time option feed: Schwab, or Alpaca with an OPRA subscription. Alpaca's free indicative
+feed is delayed and repriced, so the band stays off there unless you set `GEXLAB_STRADDLE_INDICATIVE=1`.
+The straddle price tends to run larger than the day's actual move. It is context, not a forecast.
+
+## Heat views
+
+The tabs above the chart switch between the Map and four more views of the same GEX. They are context,
+untested, and always signed (calls positive, puts negative).
+
+![Board view on synthetic demo data: net GEX by strike and expiry, with the walls tagged](docs/screenshot-heat-board.png)
+
+![Profiles view on synthetic demo data: candles beside GEX and charm bars with marks from 15 minutes ago](docs/screenshot-heat-profiles.png)
+
+- **Board**: strikes down, expiries across, so you see which date makes a level big.
+- **Session**: strikes down, the day's minutes across, candles on top, with the path of each wall and the flip.
+  Each minute has its own color scale, so compare strikes within a minute, not brightness between two times.
+- **Profiles**: candles beside the GEX and charm bars. A white circle, yellow square and orange triangle mark
+  where each bar was 15, 30 and 60 minutes ago. After the close, Profiles and the Price pane stay on the last
+  minute the lab saw live, so the bars and the marks come from the same data. Before the next open they show the
+  latest chain without marks, since the saved minutes belong to the last session.
+- **Price pane**: candles on the same price scale as the GEX bars.
+
+**Open interest or OI + today's volume.** The switch changes the Map and all four views. Open interest is fixed
+for the day. Volume has no side and counts closing trades too, so with it on each side is an upper bound on
+today's positions. Don't compare the dollars between the two. Guidance and voice alerts always use open interest.
+
+**Where the minutes come from.** While the market is open, the lab keeps each minute it fetches for the ticker on
+screen, and saves it so a relaunch keeps it. Minutes it did not fetch are rebuilt from today's open interest and
+implied volatility, and the page labels them modeled. Those have no volume, so past marks with volume on appear
+only for minutes the lab saved.
+
+**Candles.** Stocks and ETFs use Schwab's one-minute bars when Schwab serves the map, otherwise Alpaca's. SPX uses Schwab when it is connected, otherwise SPY
+scaled to SPX, and the label above the chart says which. NDX candles need Schwab.
+
+## Voice alerts
+
+The **Voice alerts** button on the Live Map speaks what happens on the ticker on screen, during market hours
+and only while the feed is fresh. Pick what you hear:
+
+- **Price action:** price crosses the gamma flip (0.1% past it, then 10 minutes quiet), nears a wall
+  (within 0.1%), breaks the call wall up or the put wall down, or reaches an edge of the 10:00 expected move.
+- **Level moves:** a wall moves to a new strike and holds there 15 minutes, or the flip moves 0.3% or more
+  and holds 15 minutes. About half of all wall changes undo within 15 minutes, so they are not announced.
+
+In the Futures view the prices are spoken as /ES equivalents. The thresholds come from 35 recorded
+sessions: one ticker averaged about 10 alerts a session, up to about 25 on a choppy day. Keep the tab open;
+browsers slow hidden tabs, so an alert can arrive up to a minute late. Context only, not a trade call.
 
 ## Futures view
 

@@ -1,5 +1,6 @@
 """Chain fetching, caching and map assembly shared by the API and the recorder."""
 from __future__ import annotations
+import dataclasses
 import math
 
 import json
@@ -11,13 +12,14 @@ from pathlib import Path
 import logging
 
 from gexlab import config, magnitude, store
+from gexlab import heatmap, straddle
 from gexlab.engine import dex as DX
 from gexlab.engine import gex as G
 from gexlab.engine import voldrift as VD
 from gexlab.engine.calendar import (NY, UTC, TradingCalendar, expiry_kind, iso_z, ny_today,
                                     settlement_dt, utc_now, valuation_label)
 from gexlab.models import Chain, Contract, Spot
-from gexlab.sources import cboe, occ
+from gexlab.sources import cboe, occ, schwab
 from gexlab.sources.alpaca import FEED_STATE, AlpacaSource, load_credentials
 from gexlab.sources.base import SourceError, limiter
 
@@ -133,7 +135,18 @@ def fetch_chain(ticker: str, priority: str = "low", now: datetime | None = None,
         now = now or utc_now()
         cal = cal or get_calendar(now)
         recorder = priority == "high"      # the recorder keeps its budget but ignores the dashboard cooldown
-        if ticker in config.CBOE_TICKERS:
+        ch, fell_back = None, None
+        # Optional Schwab source: the live map only. The recorder and the studies keep their own sources.
+        use, fell_back = _use_schwab(ticker) if not recorder and not strict else (False, None)
+        if use:
+            try:
+                ch = schwab.fetch_chain(ticker, now, cal)
+            except SourceError as e:
+                fell_back = str(e)
+                log.warning("Schwab chain for %s failed, using the fallback source: %s", ticker, e)
+        if ch is not None:
+            pass
+        elif ticker in config.CBOE_TICKERS:
             ch = cboe.fetch_chain(ticker, now, cal, budget_s=config.CBOE_CHAIN_BUDGET_S if recorder else None,
                                   respect_cooldown=not recorder)
         else:
@@ -145,6 +158,8 @@ def fetch_chain(ticker: str, priority: str = "low", now: datetime | None = None,
             else:
                 overlay = None
             ch = src.fetch_chain(ticker, now, cal, strict=strict, oi_overlay=overlay)
+        if fell_back:
+            ch.warnings.insert(0, f"Schwab is unavailable ({fell_back}), so this map uses the fallback source.")
     ch.contracts = G.finalize(ch.contracts, ch.spot.price, ch.valuation, cal)   # T from the valuation clock
     return ch
 
@@ -176,6 +191,9 @@ def cached_chain(ticker: str) -> tuple[Chain, _Entry, bool]:
                 ch = fetch_chain(ticker, "low")
                 e = _Entry(ch)
                 _CHAINS[ticker] = e
+                if not config.is_demo():
+                    _log_levels(ticker, ch)
+                    heatmap.observe(ch)
             except SourceError as ex:
                 if e is None:
                     raise
@@ -280,7 +298,19 @@ def _signed(v: float, signed: bool) -> float:
 
 # ---------------------------------------------------------------- map
 
-def build_map(ticker: str, expiries: list[str] | None, signed: bool) -> dict:
+def with_volume(contracts: list[Contract], spot: float) -> list[Contract]:
+    """Copies whose positions are open interest plus today's volume (the positions switch). Display only: the chain,
+    captures, studies, guidance and alerts stay on open interest. Volume has no side and counts closing trades too."""
+    out = []
+    for c in contracts:
+        if c.valid and c.volume and c.gamma is not None:
+            n = (c.oi or 0) + c.volume
+            c = dataclasses.replace(c, oi=n, gex=G.contract_gex(c.gamma, n, c.multiplier, spot, G.sign_of(c.type)))
+        out.append(c)
+    return out
+
+
+def build_map(ticker: str, expiries: list[str] | None, signed: bool, positions: str = "oi") -> dict:
     ticker = ticker.upper()
     chain, slot, stale = cached_chain(ticker)
     cal = get_calendar()
@@ -294,11 +324,20 @@ def build_map(ticker: str, expiries: list[str] | None, signed: bool) -> dict:
     eligible, valid, pct = cov.eligible, cov.valid, cov.pct
     quotes = quote_state(sel, cov)
 
-    key = (ticker, slot.fetched, tuple(sorted(exp_set)) if exp_set else None)
+    # Positions: exposure below reads `pos` (open interest, or open interest plus today's volume); coverage, quotes and
+    # the open interest counts always read `sel`.
+    has_vol = any(c.volume for c in sel if c.valid)
+    used = positions
+    if positions == "oi_vol" and (not has_vol or heatmap.before_open(cal, now)):
+        used = "oi"                                        # a source may still carry the last session's volume
+        has_vol = False
+    pos = with_volume(sel, spot) if used == "oi_vol" else sel
+
+    key = (ticker, slot.fetched, tuple(sorted(exp_set)) if exp_set else None, used)
     cached = _LEVEL_CACHE.get(key)
     if cached is None:
-        lv, _, _ = G.compute_levels(ticker, sel, spot)
-        prof = G.profile_curve(sel, spot)
+        lv, _, _ = G.compute_levels(ticker, pos, spot)
+        prof = G.profile_curve(pos, spot)
         cached = (lv, prof)
         if len(_LEVEL_CACHE) > 64:
             _LEVEL_CACHE.clear()
@@ -306,9 +345,12 @@ def build_map(ticker: str, expiries: list[str] | None, signed: bool) -> dict:
     lv, prof = cached
 
     lo, hi = spot * (1 - config.DISPLAY_STRIKE_BAND), spot * (1 + config.DISPLAY_STRIKE_BAND)
-    rows = G.strike_rows(sel, lo, hi)
+    rows = G.strike_rows(pos, lo, hi)
+    oi_rows = {r["strike"]: r for r in G.strike_rows(sel, lo, hi)} if pos is not sel else None
     strikes = []
     for r in rows:
+        if oi_rows is not None:                            # the open interest shown stays the real count
+            r = {**r, "call_oi": oi_rows[r["strike"]]["call_oi"], "put_oi": oi_rows[r["strike"]]["put_oi"]}
         cg, pg = r["call_gex"], _signed(r["put_gex"], signed)
         strikes.append({"strike": r["strike"], "call_gex": cg, "put_gex": pg, "net_gex": cg + pg,
                         "call_oi": r["call_oi"], "put_oi": r["put_oi"]})
@@ -316,6 +358,10 @@ def build_map(ticker: str, expiries: list[str] | None, signed: bool) -> dict:
     by_exp: dict[date, list[Contract]] = {}
     for c in sel:
         by_exp.setdefault(c.expiry, []).append(c)
+    net_exp: dict[date, float] = {}
+    for c in pos:
+        if c.valid:
+            net_exp[c.expiry] = net_exp.get(c.expiry, 0.0) + _signed(c.gex, signed)
     by_expiry = []
     for d in sorted(by_exp):
         cs = by_exp[d]
@@ -324,10 +370,10 @@ def build_map(ticker: str, expiries: list[str] | None, signed: bool) -> dict:
         # to coverage.eligible / coverage.valid. net_gex still sums every valid contract, like totals.
         by_expiry.append({"expiry": d.isoformat(), "contracts": cv.eligible, "valid": cv.valid,
                           "valid_pct": cv.pct,
-                          "net_gex": sum(_signed(c.gex, signed) for c in cs if c.valid)})
+                          "net_gex": net_exp.get(d, 0.0)})
 
-    call_tot = sum(c.gex for c in sel if c.valid and c.type == "call")
-    put_tot = sum(c.gex for c in sel if c.valid and c.type == "put")
+    call_tot = sum(c.gex for c in pos if c.valid and c.type == "call")
+    put_tot = sum(c.gex for c in pos if c.valid and c.type == "put")
     put_tot_out = _signed(put_tot, signed)
     live, lead_lv, lead_spot = None, lv, spot
 
@@ -385,8 +431,13 @@ def build_map(ticker: str, expiries: list[str] | None, signed: bool) -> dict:
     if slot.error and stale:
         warnings.append("Last refresh failed; showing the previous successful chain.")
 
+    mag = _magnitude(ticker, chain, call_tot, put_tot, spot, cal, now)
+    if mag is not None and used == "oi_vol":
+        mag = {**mag, "percentile": None, "percentile_note": "not shown with volume: those sessions were recorded on open interest"}
+
     out = {
         "ticker": ticker,
+        "positions": positions, "positions_used": used, "volume_available": has_vol,
         "as_of": iso_z(chain.as_of),
         "model_version": config.MODEL_VERSION,
         "spot": {"price": spot, "ts": iso_z(chain.spot.ts), "source": chain.spot.source,
@@ -414,9 +465,10 @@ def build_map(ticker: str, expiries: list[str] | None, signed: bool) -> dict:
         "by_expiry": by_expiry,
         "totals": {"call_gex": call_tot, "put_gex": put_tot_out,
                    "net_gex": call_tot + put_tot_out},
-        "magnitude": _magnitude(ticker, chain, call_tot, put_tot, spot, cal, now),
-        "dex": _dex(sel, spot, chain, quotes["usable"]),
+        "magnitude": mag,
+        "dex": _dex(pos, spot, chain, quotes["usable"]),
         "vol_drift": _vol_drift(ticker, chain, cal, now, market_open, lv.regime if quotes["usable"] else None),
+        "straddle_move": straddle.payload(ticker, chain, cal, now, stale=stale),
         "quotes": quotes,
         "levels": {"call_wall": lv.call_wall, "put_wall": lv.put_wall,
                    "zero_gamma": lv.zero_gamma, "nearest_zero_gamma": lv.nearest_zero_gamma,
@@ -561,12 +613,46 @@ def demo_vol_reference(ticker: str, expiry: date, settlement: str) -> dict | Non
     return {"iv": float(r["iv"]), "ts": r["ts"], "data_ts": r["ts"], "source": "demo", "kind": "snapshot"}
 
 
+_VOL_LOADED = [False]
+
+
+def _vol_file() -> Path:
+    return Path(config.CACHE_DIR) / "vol_first.json"
+
+
+def _vol_load() -> None:
+    """Today's first readings from disk, once per process, so a relaunch keeps the session's reference. That matters
+    for Schwab-fed maps (SPX, NDX and, since 2026-12-21, SPY, QQQ and stocks), which never take the recorder's."""
+    with _VOL_LOCK:
+        if _VOL_LOADED[0]:
+            return
+        _VOL_LOADED[0] = True
+        try:
+            rows = json.loads(_vol_file().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        for k, v in (rows.items() if isinstance(rows, dict) else ()):
+            if isinstance(v, dict) and {"iv", "ts", "data_ts"} <= set(v):
+                _VOL_FIRST.setdefault(tuple(str(k).split("|")), v)
+
+
+def _vol_save() -> None:
+    from gexlab.sources.base import atomic_write_bytes
+    try:
+        _vol_file().parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_bytes(_vol_file(), json.dumps({"|".join(k): v for k, v in _VOL_FIRST.items()}).encode("utf-8"))
+    except OSError as e:
+        log.warning("could not save the Vol Drift reference: %s", e)
+
+
 def _remember_first(key: tuple, iv: float, at: datetime, data_ts: datetime) -> dict:
+    _vol_load()
     with _VOL_LOCK:
         if key not in _VOL_FIRST:
             for k in [k for k in _VOL_FIRST if k[1] != key[1]]:
                 del _VOL_FIRST[k]                       # keep one session in memory
             _VOL_FIRST[key] = {"iv": iv, "ts": iso_z(at), "data_ts": iso_z(data_ts), "source": "app", "kind": None}
+            _vol_save()
         return _VOL_FIRST[key]
 
 
@@ -631,13 +717,16 @@ def vol_drift(ticker: str, chain: Chain, cal: TradingCalendar, now: datetime, ma
                       "k_lo": res.k_lo, "k_hi": res.k_hi, "iv_lo_pct": round(res.iv_lo * 100, 2),
                       "iv_hi_pct": round(res.iv_hi * 100, 2), "usable": res.usable}
 
-    key = (ticker, day.isoformat(), expiry.isoformat(), st)
+    # A Schwab chain is compared only with Schwab readings: the recorder never uses Schwab, and an IV from one
+    # vendor's quotes against another's would read as drift that is only a source change.
+    schwab_feed = chain.feed == "schwab"
+    key = (ticker, day.isoformat(), expiry.isoformat(), st) + (("schwab",) if schwab_feed else ())
     ref = None
     if config.is_demo():
         ref = demo_vol_reference(ticker, expiry, st)
     else:
         try:
-            ref = recorder_vol_reference(ticker, day, expiry, st, db_path)
+            ref = None if schwab_feed else recorder_vol_reference(ticker, day, expiry, st, db_path)
         except Exception as ex:  # noqa: BLE001
             log.warning("stored vol reference unavailable for %s: %s", ticker, ex)
         sess = cal.sessions.get(day)
@@ -649,6 +738,7 @@ def vol_drift(ticker: str, chain: Chain, cal: TradingCalendar, now: datetime, ma
         if market_open and day == ny_today(now) and known and min(times) >= opened and chain.valuation >= opened:
             first = _remember_first(key, res.iv, chain.valuation, max(times))
         else:
+            _vol_load()
             with _VOL_LOCK:
                 first = _VOL_FIRST.get(key)
         ref = ref or first
@@ -833,10 +923,208 @@ def health() -> dict:
     return {"status": "ok", "demo": demo, "feeds": feeds, "market_open": market_open,
             "last_frozen_capture": None if demo else last_frozen(),
             "latest_captures": _demo_latest_captures() if demo else latest_captures(), "rate": rate,
-            "keys_configured": demo or load_credentials() is not None, "calendar": calendar}
+            "keys_configured": demo or load_credentials() is not None, "calendar": calendar,
+            "sources": data_sources()}
+
+
+# ---------------------------------------------------------------- data sources panel
+
+SOURCE_SETUP = {
+    "alpaca": "Free Alpaca account: put APCA_API_KEY_ID and APCA_API_SECRET_KEY in .env (or point ALPACA_ENV_FILE "
+              "at a file that has them). The free plan works; a paid OPRA plan makes the option quotes real time.",
+    "schwab": "Optional, needs a Schwab brokerage account: create an app at developer.schwab.com (Market Data "
+              "Production, callback https://127.0.0.1), wait for Ready For Use, put SCHWAB_APP_KEY and "
+              "SCHWAB_APP_SECRET in .env, restart, then Sign in to Schwab here. The sign-in lasts 7 days.",
+    "cboe": "No setup. Cboe's free delayed quotes, used for an index only when no other source has it.",
+    "occ": "No setup. The clearing house's own open interest file, downloaded once a day.",
+}
+
+
+STOCKS = "STOCKS"     # the one saved choice every stock and ETF off the pinned chips shares (Data sources: Stocks)
+
+
+def _pref_key(ticker: str) -> str:
+    """Where a ticker's choice is saved: the pinned chips and indexes each have their own, every other stock shares
+    STOCKS (one Stocks row in the panel, never one per stock)."""
+    t = ticker.upper()
+    return t if t in config.PINNED_TICKERS or t in config.INDEX_TICKERS else STOCKS
+
+
+def source_choices(ticker: str) -> list[str]:
+    """Live map sources a user may pick between for a ticker (besides "auto"). Only tickers with two working sources:
+    SPX, SPY, QQQ and stocks (Schwab or Alpaca). NDX has only Schwab since Cboe's block."""
+    alpaca = ticker in config.ALPACA_INDEX or ticker not in config.INDEX_TICKERS
+    out = [s for s, ok in (("schwab", config.schwab_serves(ticker)), ("alpaca", alpaca)) if ok]
+    return out if len(out) > 1 else []
+
+
+def _read_prefs() -> dict:
+    try:
+        prefs = json.loads(Path(config.SOURCE_PREFS_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return prefs if isinstance(prefs, dict) else {}       # a hand-edited list or number reads as no choice
+
+
+def source_pref(ticker: str) -> str:
+    """The saved choice for a ticker: auto (Schwab when connected) or one source. Saved by the lab, so every browser
+    and the API agree; an unknown or stale value reads as auto."""
+    key = _pref_key(ticker)
+    if key == STOCKS and not source_choices(STOCKS):     # list mode (GEXLAB_SCHWAB_TICKERS): no Stocks row to undo it
+        return "auto"
+    v = str(_read_prefs().get(key, "auto"))
+    return v if v in source_choices(ticker.upper()) else "auto"
+
+
+def set_source_pref(ticker: str, value: str) -> None:
+    from gexlab.sources.base import atomic_write_bytes
+    ticker, value = ticker.upper(), (value or "").lower()
+    if _pref_key(ticker) != ticker:
+        raise SourceError(f"{ticker} follows the Stocks choice: set STOCKS instead", status=400)
+    if value != "auto" and value not in source_choices(ticker):
+        raise SourceError(f"{ticker} has no source choice {value!r}", status=400)
+    # also prunes keys nothing reads: 1.7.1 per-stock choices, hand-edited lowercase keys
+    prefs = {k: v for k, v in _read_prefs().items() if k != ticker and isinstance(k, str) and _pref_key(k) == k}
+    if value != "auto":
+        prefs[ticker] = value
+    path = Path(config.SOURCE_PREFS_FILE)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_bytes(path, json.dumps(prefs, indent=1).encode("utf-8"))
+    # the next map request uses the new source at once (for Stocks: every cached stock map)
+    moved = [ticker] if ticker != STOCKS else [t for t in {*_CHAINS, *_LOCKS} if _pref_key(t) == STOCKS]
+    invalidate_chains(moved)
+    from gexlab import heatmap
+    heatmap.forget_candles(moved)                # candles follow at once too, not after their cache runs out
+
+
+def invalidate_chains(tickers: list[str] | None = None) -> None:
+    """Drop cached map chains so the next load fetches again. Takes each ticker's lock first, so a refresh already in
+    flight finishes and is then dropped, instead of putting an old-source chain back after the drop."""
+    for t in [x.upper() for x in (tickers if tickers is not None else {*_CHAINS, *_LOCKS})]:
+        with _LOCKS.setdefault(t, threading.Lock()):
+            _CHAINS.pop(t, None)
+
+
+def _use_schwab(ticker: str) -> tuple[bool, str | None]:
+    """(use Schwab now, why not: shown on the map whenever Schwab is set up but cannot serve this ticker)."""
+    if not config.schwab_serves(ticker):
+        return False, None
+    pref = source_pref(ticker)
+    if pref == "alpaca":
+        return False, None
+    if not schwab.connected():
+        if pref == "schwab":
+            return False, f"Schwab is chosen for {ticker} but not available: {schwab.status()['detail']}"
+        return False, None
+    if schwab.cooling_down(ticker):             # a recent failure on this ticker: say so on every refresh
+        return False, schwab.last_error(ticker) or "Schwab is cooling down after a failure"
+    return True, None
+
+
+def _active_source(ticker: str, schwab_on: bool) -> str | None:
+    """Which source the live map uses for a pinned ticker (or STOCKS, any other stock) right now (None: nothing can serve it)."""
+    if config.is_demo():
+        return "demo"
+    if (schwab_on and config.schwab_serves(ticker) and source_pref(ticker) != "alpaca"
+            and not schwab.cooling_down(ticker)):
+        return "schwab"
+    if ticker in config.CBOE_TICKERS:
+        return "cboe"
+    return "alpaca" if load_credentials() is not None else None
+
+
+def data_sources() -> dict:
+    """Every data source, its state, what it powers and how to connect it. Never calls a vendor."""
+    demo = config.is_demo()
+    sch = schwab.status()
+    schwab_on = sch["state"] in ("connected", "expiring", "error")    # signed in; "error" = one ticker cooling down
+    alpaca_keys = load_credentials() is not None
+    opts = FEED_STATE["options"]
+    rows = [
+        {"id": "alpaca", "name": "Alpaca", "required": True, "state": "connected" if alpaca_keys else "no_keys",
+         "tickers": [f"{t} (fallback)" if schwab_on and (config.SCHWAB_ALL or config.schwab_serves(t)) else t
+                     for t in ["SPY", "QQQ", "stocks", *sorted(config.ALPACA_INDEX)]],
+         "delay": "real time (OPRA plan)" if opts == "opra" else "about 15 min (free plan)" if opts == "indicative"
+         else "checked on first use",
+         "detail": ("Option chains for ETFs, stocks and SPX when Schwab is not connected (or a ticker is set to "
+                    "Alpaca)." if config.SCHWAB_ALL else
+                    "Option chains for ETFs and stocks, and SPX unless Schwab is connected.") if alpaca_keys
+         else "Not set up. SPY, QQQ, stocks and SPX need it."},
+        {"id": "schwab", "name": "Schwab", "required": False, "state": sch["state"], "tickers": sch["tickers"],
+         "delay": "real time", "hours_left": sch["hours_left"], "detail": sch["detail"],
+         "last_error": sch["last_error"]},
+        {"id": "cboe", "name": "Cboe", "required": False,
+         "state": "cooling" if any(cboe.cooling_down(t) for t in config.CBOE_TICKERS) else
+         ("standby" if config.CBOE_TICKERS else "unused"),
+         "tickers": [f"{t} (fallback)" if schwab_on and config.schwab_serves(t) else t
+                     for t in sorted(config.CBOE_TICKERS)], "delay": "about 15 min",
+         "detail": ("Free delayed index quotes, used for NDX only when Schwab is not connected. " if schwab_on else
+                    "Free delayed index quotes. ") +
+                   "Cboe has refused automated reads since Nov 20, 2026, so an index that only Cboe serves may not "
+                   "load." if config.CBOE_TICKERS else "Not used: every index has another source."},
+        {"id": "occ", "name": "OCC", "required": False, "state": "connected", "tickers": ["open interest"],
+         "delay": "prior session", "detail": "Open interest for Alpaca chains (Schwab chains carry their own, "
+                                             "which matched OCC on every contract when tested)."},
+    ]
+    for r in rows:
+        r["setup"] = SOURCE_SETUP[r["id"]]
+        if demo:
+            r["state"], r["detail"] = "demo", "Demo mode: synthetic fixtures, no source is called."
+    # Stocks: one row for every typed stock and ETF. Not in list mode (GEXLAB_SCHWAB_TICKERS), where a listed stock is
+    # on Schwab and the rest on Alpaca, so one row could not say which.
+    tickers = [*config.PINNED_TICKERS, *([STOCKS] if config.SCHWAB_ALL else [])]
+    routes = {t: _active_source(t, schwab_on and not demo) for t in tickers}
+    choices = {} if demo else {t: {"value": source_pref(t), "options": ["auto", *source_choices(t)]}
+                               for t in tickers if source_choices(t)}
+    return {"sources": rows, "routes": routes, "choices": choices,
+            "schwab_signin": {"available": sch["state"] not in ("off", "not_installed", "no_keys"),
+                              "local_only": True}}
 
 
 # ---------------------------------------------------------------- futures view (display transform only)
+
+def _log_levels(ticker: str, chain: Chain) -> None:
+    """Today's 0DTE levels into the thinkorswim log (tos.record). Never takes the map down."""
+    try:
+        from gexlab import tos
+        tos.record(ticker, chain, get_calendar(chain.as_of))
+    except Exception as ex:  # noqa: BLE001
+        log.warning("level log skipped for %s: %s", ticker, ex)
+
+
+def tos_script(ticker: str, target: str = "index") -> dict:
+    """GET /api/tos: the day's 0DTE call wall, put wall and flip as a thinkScript study (see gexlab/tos.py).
+    target "futures" converts to the front /ES or /MNQ contract with the Futures view's current ratio and basis."""
+    from gexlab import tos
+    ticker = ticker.upper()
+    chain, _, stale = cached_chain(ticker)      # a refresh here also logs the newest levels
+    now = chain.as_of if config.is_demo() else utc_now()
+    cal = get_calendar(now)
+    d = ny_today(now)
+    rows = tos.load(ticker, d)
+    if not rows and cal.market_open(now):
+        row = tos.record(ticker, chain, cal, now)
+        rows = [row] if row else []
+    if not rows:
+        lv = tos.zero_dte_levels(ticker, chain, cal, now)    # market closed or demo: one position, the current one
+        rows = [{"ts": iso_z(chain.spot.ts or now), **lv}] if lv else []
+    kw: dict = {"label": f"{ticker} index points" if ticker in config.INDEX_TICKERS else f"{ticker} prices"}
+    contract = None
+    if target == "futures":
+        fv = futures_view(ticker)
+        if not fv.get("available"):
+            raise SourceError(f"No futures conversion for {ticker}: {fv.get('reason')}", status=503)
+        cv, contract = fv["convert"], fv["contract"]["symbol"]
+        kw.update(label=f"{contract} futures prices", ratio=cv["ratio"], basis=cv["basis"], tick=cv["tick"],
+                  note=(f"Converted with the current basis {cv['basis']:+.2f}"
+                        + (f" and ratio {cv['ratio']:.4f}" if cv["ratio"] != 1 else "")
+                        + "; earlier positions use today's basis too, so they are estimates."))
+    band = straddle.payload(ticker, chain, cal, now, stale=stale).get("band")
+    text = tos.script(ticker, d, rows, generated=now, straddle=band, **kw)
+    return {"ticker": ticker, "target": target, "contract": contract, "date": d.isoformat(), "positions": len(rows),
+            "first_at": rows[0]["ts"] if rows else None,
+            "straddle": band is not None, "script": text}
+
 
 def futures_view(ticker: str, override_price: float | None = None, override_basis: float | None = None) -> dict:
     """GET /api/futures. Reads the index's Cboe payload through the map's own cache (same 60 s politeness floor)
@@ -860,6 +1148,25 @@ def futures_view(ticker: str, override_price: float | None = None, override_basi
     if load_credentials() is not None:
         src = AlpacaSource(who="futures")
         trade_at, latest = src.trade_at, src.latest_trade
+    if (config.schwab_serves(index) and source_pref(index) != "alpaca" and schwab.connected()
+            and not schwab.cooling_down(f"{index} futures")):
+        # Schwab connected and not set aside for this index in Data sources: the live index level and the quarterly AM options from one Schwab request. NDX has no
+        # other working source since Cboe's block; SPX gets a real index level instead of the parity estimate.
+        c = futures.front_contract(index, ny_today(now))
+        try:
+            S = cached_chain(index)[0].spot.price
+        except SourceError:
+            S = None
+        try:
+            band = (S or 0) * config.FUTURES_STRIKE_BAND
+            spot, snaps = schwab.quarterly_quotes(index, c.expiry, (S - band) if S else 0.0,
+                                                  (S + band) if S else float("inf"), now, cal)
+            return futures.build(ticker, now=now, cal=cal, market_open=cal.market_open(now),
+                                 payload=futures.alpaca_payload(index, spot, snaps, vendor="schwab"),
+                                 trade_at=trade_at, latest_trade=latest, override_price=override_price,
+                                 override_basis=override_basis)
+        except SourceError as e:
+            log.warning("Schwab futures quotes for %s failed, using the fallback source: %s", index, e)
     if index in config.ALPACA_INDEX:
         # Since Cboe's block (2026-11-20): the map's live parity spot plus Alpaca quotes for the AM options that
         # settle the futures contract. One snapshots request per refresh.
@@ -869,7 +1176,8 @@ def futures_view(ticker: str, override_price: float | None = None, override_basi
         c = futures.front_contract(index, ny_today(now))
         S = chain.spot.price
         lo, hi = S * (1 - config.FUTURES_STRIKE_BAND), S * (1 + config.FUTURES_STRIKE_BAND)
-        feed = chain.feed if chain.feed in ("opra", "indicative") else "indicative"
+        # The chain may come from Schwab; the futures quotes always come from Alpaca, on the plan this install has.
+        feed = chain.feed if chain.feed in ("opra", "indicative") else (FEED_STATE["options"] or "indicative")
         status, snaps = src._snapshots_one(config.FUTURES[index]["option_root"], feed,
                                            c.expiry - timedelta(days=1), c.expiry, lo, hi)
         if status != 200:

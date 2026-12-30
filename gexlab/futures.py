@@ -160,6 +160,7 @@ class IndexPayload:
     index_time: datetime | None    # the index value's market-data time (about 15 min before payload_ts)
     pairs_by_expiry: dict[date, dict[float, dict]]   # option_root contracts only, quarterly months only
     live: bool = False             # Alpaca (2026-11-20): price is the live parity spot and the quotes share its clock
+    vendor: str = "cboe"           # cboe | alpaca | schwab (2026-12-01: Schwab's live index level and quotes)
 
 
 _PARSED: dict[str, tuple[tuple, IndexPayload]] = {}
@@ -197,7 +198,7 @@ def parse_payload(index: str, body: bytes) -> IndexPayload:
     return IndexPayload(index, float(data["current_price"]), pts, parse_index_time(data.get("last_trade_time")), pairs)
 
 
-def alpaca_payload(index: str, spot, snaps: dict) -> IndexPayload:
+def alpaca_payload(index: str, spot, snaps: dict, vendor: str = "alpaca") -> IndexPayload:
     """The same shape from Alpaca, for an index Alpaca carries (SPX since Cboe's block on 2026-11-20): the map's live
     parity spot as the price and index time, and bid/ask pairs of the AM monthly root from Alpaca snapshots
     ({symbol: snapshot}) for the quarterly expiry. The quotes and the spot are live, so nothing is delayed."""
@@ -213,7 +214,7 @@ def alpaca_payload(index: str, spot, snaps: dict) -> IndexPayload:
         if occ.root != root or occ.expiry.month not in config.FUTURES_MONTHS or bid is None or ask is None:
             continue
         pairs.setdefault(occ.expiry, {}).setdefault(occ.strike, {})[occ.type] = (float(bid), float(ask))
-    return IndexPayload(index, float(spot.price), spot.ts, spot.ts, pairs, live=True)
+    return IndexPayload(index, float(spot.price), spot.ts, spot.ts, pairs, live=True, vendor=vendor)
 
 
 def cached_payload(index: str, body: bytes) -> IndexPayload:
@@ -247,17 +248,19 @@ def parity_block(c: FuturesContract, p: IndexPayload, now: datetime, cal: Tradin
             "rate": config.FUTURES_RATE, "rate_source": config.FUTURES_RATE_SOURCE, "t_years": None,
             "strikes": [], "usable_pairs": 0, "spread": None, "option_root": config.FUTURES[c.index]["option_root"],
             "option_expiry": exp.isoformat() if exp else None, "settlement": "AM",
-            "source": "alpaca" if p.live else "cboe",
+            "source": p.vendor if p.live else "cboe",
             "as_of": iso_z(p.payload_ts), "index_time": iso_z(p.index_time)}
     if exp is None:
-        base["reason"] = (f"{'Alpaca' if p.live else 'Cboe'} lists no {base['option_root']} AM options for "
+        base["reason"] = (f"{p.vendor.capitalize() if p.live else 'Cboe'} lists no {base['option_root']} AM options for "
                           f"{c.expiry:%b %d}, the expiry that settles this contract")
         return base
     if predates_session(cal, p.index_time, now):
         # Never a basis from today's option quotes over yesterday's index, and never into the smoothing history.
         base["prior_close"] = True
-        base["reason"] = (f"Cboe's {p.index} value is still the prior close (its first live value arrives about "
-                          f"09:45 ET), so a basis would mix today's option quotes with yesterday's {p.index}")
+        who = p.vendor.capitalize() if p.live else "Cboe"
+        when = " (its first live value arrives about 09:45 ET)" if who == "Cboe" else ""
+        base["reason"] = (f"{who}'s {p.index} value is still the prior close{when}, so a basis would mix today's "
+                          f"option quotes with yesterday's {p.index}")
         return base
     t_ref = valuation_time(cal, now, p.payload_ts)
     T = time_to_expiry(t_ref, exp, "AM", cal)
@@ -335,7 +338,9 @@ def etf_ratio(etf: str, p: IndexPayload, trade_at, cal: TradingCalendar | None =
     return {"value": p.price / tr.price, "index_price": p.price, "index_time": iso_z(p.index_time),
             "etf": etf, "etf_price": tr.price, "etf_time": iso_z(tr.ts),
             "lag_s": round((at - tr.ts).total_seconds(), 1) if tr.ts else None, "source": tr.source,
-            "note": (f"{p.index} from its options by put-call parity (the {at.astimezone(NY):%H:%M:%S} ET quotes) "
+            "note": (f"{p.index} from Schwab (its {at.astimezone(NY):%H:%M:%S} ET value) over the last {etf} trade at "
+                     f"or before that second (Alpaca). Both live." if p.live and p.vendor == "schwab" else
+                     f"{p.index} from its options by put-call parity (the {at.astimezone(NY):%H:%M:%S} ET quotes) "
                      f"over the last {etf} trade at or before that second, both from Alpaca." if p.live else
                      f"{p.index} from Cboe (its {at.astimezone(NY):%H:%M:%S} ET value) over the last {etf} "
                      f"trade at or before that second (Alpaca). Same instant, so the 15 minute delay drops out.")}
@@ -424,6 +429,10 @@ def _override(index, etf, p: IndexPayload, ratio_known, price, market_open, trad
          "label": f"Cboe {index}, about 15 min delayed: your basis also holds any move since then"}
     if demo:
         o.update(index_source="demo", delayed=False, label="Synthetic fixture")
+    elif p.live and p.vendor == "schwab":
+        o.update(index_source="schwab", delayed=False,
+                 label=f"Live {index} from Schwab" if market_open
+                 else f"{index} close from Schwab: your basis also holds any move since the close")
     elif p.live:
         o.update(index_source="alpaca_parity", delayed=False,
                  label=f"Live {index} from its options (put-call parity)" if market_open

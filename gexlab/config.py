@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 # ---------------------------------------------------------------- identity
-APP_VERSION = "1.3.2"            # The public release this build is. Bump it before tagging a release: the update check
+APP_VERSION = "1.7.2"            # The public release this build is. Bump it before tagging a release: the update check
                                  # (gexlab/update_check.py) compares it with GitHub's latest release tag.
 UPDATE_REPO = "simonro/Edge-GEX-Lab"  # Where the update check looks for releases (the public repo).
 UPDATE_EVERY_H = 24              # At most one update check a day; the answer is cached in CACHE_DIR.
@@ -81,6 +81,7 @@ FEED_LABELS = {
     "opra": "OPRA quotes, refreshed 60s",
     "indicative": "Indicative quotes, modified; trades delayed 15m",
     "cboe_delayed": "Cboe delayed quotes (about 15 min)",
+    "schwab": "Schwab real-time quotes, refreshed 60s",
     "demo": "Synthetic fixture",
 }                                # SPEC: labels exactly as written.
 FEED_REDETECT_S = 3600           # Re-test OPRA entitlement hourly so an upgraded plan is picked up without a restart.
@@ -88,6 +89,7 @@ ASSET_CACHE_S = 86400            # SPEC: asset list for search is cached daily.
 CALENDAR_CACHE_S = 21600         # Calendar changes rarely; 6 h keeps early closes current without spamming.
 CALENDAR_RETRY_S = 300           # After a failed calendar fetch, retry in 5 min instead of trusting a fallback for 6 h.
 CALENDAR_DISK_CACHE = ROOT / "data" / "cache" / "calendar_alpaca.json"  # Last validated exchange calendar, survives restarts.
+HEAT_DIR = CACHE_DIR / "heat"     # Today's live minutes for the heat views (one small file each), so a relaunch keeps them.
 CONTRACTS_CACHE_S = 1800         # OI moves once a day; 30 min avoids refetching thousands of contracts every refresh.
 
 # ---------------------------------------------------------------- rate limits
@@ -144,6 +146,49 @@ CBOE_FAIL_COOLDOWN_MAX_S = 300
 CBOE_OI_SAME_MAX_FRAC = 0.01     # When at most 1% of the contracts both feeds report differ, Cboe carries Alpaca's
                                  # OI vintage and takes Alpaca's dated OI date; above it Cboe is the newer file and its
                                  # date is inferred as the most recent completed session before the payload day.
+
+# ---------------------------------------------------------------- Schwab (optional, live map only)
+# Verified 2026-11-30 on a retail account: /marketdata/v1/chains for $SPX and $NDX returns real-time quotes, IV,
+# gamma and open interest (SPXW and NDXP 0DTE, every contract near the money with OI). The full 0 to 7 day window is
+# one request (SPX 5.2 MB in 2.6 s, NDX 6.1 MB in 3.4 s, not truncated). Schwab is optional: without keys and a
+# sign-in, nothing changes. The recorder and the studies never use it (their cohort stays on Alpaca).
+_SCHWAB_RAW = os.getenv("GEXLAB_SCHWAB_TICKERS", "ALL").strip().upper()
+SCHWAB_ALL = _SCHWAB_RAW in ("ALL", "*")
+SCHWAB_TICKERS = INDEX_TICKERS if SCHWAB_ALL else {t.strip() for t in _SCHWAB_RAW.split(",") if t.strip()}
+                                 # Tickers the live map takes from Schwab when it is connected. Since 2026-12-21 every
+                                 # ticker (ALL): Alpaca's free plan is about 15 minutes delayed, Schwab is real time.
+                                 # Was indexes only, because an ETF or stock's after-hours last print would break the
+                                 # closed-market spot rule; schwab.fetch_chain now takes the regular-session close from
+                                 # Schwab's minute bars instead. A comma list (SPX,NDX) limits it to those tickers.
+
+
+REGULAR_CLOSE_SETTLE_S = 900      # A stock's Schwab close is cached for the night only from 15 min after the bell
+                                 # (the closing auction and the day's candle are final by then); earlier reads refetch.
+
+
+def schwab_serves(ticker: str) -> bool:
+    """Does the live map take this ticker from Schwab when Schwab is connected?"""
+    return SCHWAB_ALL or ticker.upper() in SCHWAB_TICKERS
+
+
+SCHWAB_DISABLED = os.getenv("GEXLAB_SCHWAB", "1").strip() == "0"  # GEXLAB_SCHWAB=0 turns the source off.
+SCHWAB_AUTHORIZE_URL = "https://api.schwabapi.com/v1/oauth/authorize"
+SCHWAB_SHARED_TOKENS_DB = "~/.schwabdev/tokens.db"   # schwabdev's default file. Used only when the keys come from
+                                 # SCHWAB_ENV_FILE, that is from the app that already signs in there (Edge Trader),
+                                 # so both apps share one Schwab app and one sign-in.
+SCHWAB_OWN_TOKENS_DB = "~/.schwabdev/edge-gex-lab.db"  # Keys set in this project: a file of its own, so a different
+                                 # Schwab app never replaces another app's sign-in (schwabdev keeps one row per file).
+                                 # SCHWAB_TOKENS_DB overrides both.
+SCHWAB_REFRESH_TOKEN_DAYS = 7    # Schwab's refresh token lasts 7 days; then a browser sign-in is required.
+SCHWAB_SAFETY_HOURS = 2          # Stop using Schwab 2 h before expiry: schwabdev starts an interactive login when
+                                 # under 1 h is left, and a server must never reach that prompt.
+SCHWAB_WARN_HOURS = 48           # The Data sources badge turns amber when less than 2 days are left.
+SCHWAB_TIMEOUT_S = 15            # A full window took 3.4 s; 15 s fails a sick call without stalling the map.
+SCHWAB_FAIL_COOLDOWN_S = 60      # After a Schwab failure, the map uses the fallback source for this long, doubling on
+SCHWAB_FAIL_COOLDOWN_MAX_S = 900  # each failure in a row up to 15 min, so a Schwab outage does not stall every refresh.
+
+SOURCE_PREFS_FILE = ROOT / "data" / "source_prefs.json"  # The Data sources picker's saved choice per ticker (SPX:
+                                 # auto, schwab or alpaca). Live map and Futures view only; never the recorder.
 
 # ---------------------------------------------------------------- window and refresh
 WINDOW_DAYS = 7                  # SPEC: expiries 0 to 7 calendar days.
@@ -210,6 +255,12 @@ OI_NULL_AMBIGUOUS_MAX_FRAC = 0.50  # Alpaca returns open_interest null, never 0,
                                  # as zero only while the OI feed is healthy: of the series that traded on or before the
                                  # OI date, at most this share may lack a record. Above it the feed is treated as broken
                                  # and the nulls stay unknown (they count against coverage).
+
+# ---------------------------------------------------------------- straddle move (display only, 2026-12-08)
+STRADDLE_ANCHOR_AT = time(10, 0)  # The first valid 0DTE straddle move from 10:00 ET on is the day's band.
+STRADDLE_INDICATIVE = os.getenv("GEXLAB_STRADDLE_INDICATIVE", "0") == "1"
+                                 # Alpaca's free indicative quotes are widened by Alpaca: off until one session's
+                                 # comparison against OPRA shows the straddle close enough.
 
 # ---------------------------------------------------------------- option settlement (America/New_York)
 DEFAULT_SETTLE_PM = time(16, 0)  # SPEC: PM settlement 16:00 ET (early-close aware via the calendar).

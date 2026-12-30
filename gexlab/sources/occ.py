@@ -18,9 +18,10 @@ it is). Any failure leaves the chain on Alpaca OI with the reason; this module n
 """
 from __future__ import annotations
 
+import os
 import threading
 import time as _time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -30,7 +31,7 @@ from gexlab import config
 from gexlab.engine.calendar import TradingCalendar
 from gexlab.models import Contract
 from gexlab.sources.base import Hasher
-from gexlab.sources.cboe import _alpaca_info, _date_counts, _fmt_day, infer_oi_date
+from gexlab.sources.cboe import _alpaca_info, _date_counts, _fmt_day
 
 UTC = timezone.utc
 NY = ZoneInfo("America/New_York")
@@ -76,7 +77,7 @@ def fetch_series(ticker: str, client: httpx.Client | None = None, now: float | N
         if path.is_file():
             mtime = path.stat().st_mtime
             same_day = (datetime.fromtimestamp(mtime, NY).date() == datetime.fromtimestamp(now, NY).date())
-            if now - mtime < config.OCC_CACHE_S and same_day:
+            if 0 <= now - mtime < config.OCC_CACHE_S and same_day:
                 return path.read_text(encoding="utf-8"), datetime.fromtimestamp(mtime, UTC)
         if now - _FAILED.get(ticker, 0.0) < config.OCC_FAIL_COOLDOWN_S:
             raise RuntimeError("OCC failed moments ago; waiting before asking again")
@@ -102,20 +103,23 @@ def fetch_series(ticker: str, client: httpx.Client | None = None, now: float | N
         tmp = path.with_suffix(".tmp")
         tmp.write_text(text, encoding="utf-8")
         tmp.replace(path)
+        os.utime(path, (now, now))      # the cache age is judged on the same clock as `now` (an injected one in tests)
         return text, datetime.fromtimestamp(now, UTC)
 
 
 def oi_date_for(cal: TradingCalendar | None, fetched: datetime, as_of: datetime) -> str | None:
-    """The session OCC's file most likely carries: the one before the download's day, or one earlier for a
-    download before OCC_FRESH_AFTER (the overnight file may not be out yet)."""
-    d = infer_oi_date(cal, fetched, as_of)
-    if d is None or cal is None or fetched.astimezone(NY).time() >= config.OCC_FRESH_AFTER:
-        return d
+    """The session OCC's file most likely carries. A session's file is out by OCC_FRESH_AFTER on the next calendar
+    day, so it is the last session before the download's day, or before the day before for an earlier download.
+    Friday's file is out on Saturday and stays current until Tuesday (Sat 2026-12-12: 82% of contracts differed
+    from Alpaca's Dec 10 values, so the file was already Friday's)."""
+    if cal is None:
+        return None
+    ny = fetched.astimezone(NY)
+    day = ny.date() if ny.time() >= config.OCC_FRESH_AFTER else ny.date() - timedelta(days=1)
     try:
-        from datetime import date
-        return cal.prev_session(date.fromisoformat(d)).isoformat()
+        return cal.prev_session(day).isoformat()
     except (ValueError, KeyError, IndexError):
-        return d
+        return None
 
 
 def apply_oi(ticker: str, contracts: list[Contract], as_of: datetime, cal: TradingCalendar | None,

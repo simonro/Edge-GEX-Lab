@@ -52,7 +52,8 @@ def scorecard_status() -> dict:
 
 
 def _sc_summary(sc: dict) -> dict:
-    passed = bool((sc.get("study1") or {}).get("passed") or (sc.get("study2") or {}).get("passed"))
+    s2 = sc.get("study2") or {}
+    passed = bool((sc.get("study1") or {}).get("passed") or s2.get("passed") or (s2.get("tilt") or {}).get("passed"))
     return {"passed": passed, "lead": sc.get("lead") if passed else None}
 
 

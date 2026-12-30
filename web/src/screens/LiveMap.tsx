@@ -3,10 +3,13 @@ import { api } from "../api/client";
 import type { Dex, Expiration, FuturesView, GexMap, Magnitude, SearchHit, VolDrift } from "../api/types";
 import GexProfile, { type ProfileLevels } from "../components/GexProfile";
 import GuidancePanel from "../components/GuidancePanel";
+import { HeatPanel, POS_NOTE, PositionsSwitch, VIEW_OPTIONS, readView, storeView, usePositions, type MapView } from "../components/HeatViews";
 import { Drawer, ErrorState, Icon, Lead, Panel, Seg, Skeleton, usePresent, useTopMeta } from "../components/ui";
+import { SOURCE_CHANGED_EVENT, openSources } from "../components/DataSources";
 import { GEX_UNITS, dayFull, dayShort, distText, gex, int, nyDay, nyTime, nyToday, pct, price, px, signed as signedNum, spotRef, strike } from "../lib/format";
 import { CURRENT_GATE, gateMin } from "../lib/gate";
 import FuturesPanel from "../components/FuturesPanel";
+import VoiceAlerts from "../components/VoiceAlerts";
 import { FUTURES_TICKERS, convOf, futPx, toFut, type FutConv, type StoredOverride } from "../lib/futures";
 import { useAsync, useNow } from "../lib/hooks";
 import { liveOf, spotOf } from "../lib/live";
@@ -77,6 +80,8 @@ function oiSourceText(m: GexMap): string {
   const o = m.oi_source;
   if (!o || !o.label) return "Synthetic fixture.";
   const alp = o.alpaca_oi_date ? dayShort(o.alpaca_oi_date) : null;
+  if (o.kind === "schwab")
+    return `${o.label}. The whole chain comes from Schwab in one request: quotes, spot, IV and open interest. Schwab prints no OI date; open interest changes once a day, so it is dated the session before today. Schwab's open interest matched OCC's file on every contract when this source was tested.`;
   if (o.kind === "occ") {
     const head = `${o.label}. Quotes, spot and IV come from Alpaca; open interest comes from OCC, the options clearing house, joined by OCC symbol (${o.matched ?? "?"} of ${o.total ?? "?"} contracts).`;
     if (o.basis === "matches_alpaca") return `${head} OCC's numbers match Alpaca's, so they carry Alpaca's date${alp ? ` (${alp})` : ""}.`;
@@ -90,6 +95,34 @@ function oiSourceText(m: GexMap): string {
     return `${head} Cboe publishes no OI date; its numbers differ from Alpaca's${alp ? ` (dated ${alp})` : ""}, so it is read as the newer file and dated the most recent completed session before the payload's day.`;
   }
   return `${o.label}. Open interest from Alpaca's contracts endpoint, with the date Alpaca reports.${o.fallback_reason ? ` The fresher open interest file was not used: ${o.fallback_reason}.` : ""}`;
+}
+
+/** Copies today's 0DTE call wall, put wall and flip as a thinkorswim study (Futures view on: /ES or /MNQ prices). */
+function TosCopy({ ticker, target }: { ticker: string; target: "index" | "futures" }) {
+  const [state, setState] = useState<{ kind: "idle" | "busy" | "ok" | "err"; text?: string }>({ kind: "idle" });
+  const copy = async () => {
+    setState({ kind: "busy" });
+    try {
+      const r = await api.tos(ticker, target);
+      await navigator.clipboard.writeText(r.script);
+      setState({ kind: "ok", text: `Copied ${r.positions} position${r.positions === 1 ? "" : "s"}${r.contract ? ` as ${r.contract}` : ""}. In thinkorswim: Studies, Edit studies, Create, paste over the code, OK.` });
+    } catch (e) {
+      setState({ kind: "err", text: e instanceof Error ? e.message : String(e) });
+    }
+    window.setTimeout(() => setState({ kind: "idle" }), 8000);
+  };
+  const label = state.kind === "busy" ? "Copying" : state.kind === "ok" ? "Copied" : state.kind === "err" ? "Copy failed" : "TOS";
+  return (
+    <button
+      type="button"
+      className={`tos-btn${state.kind === "ok" ? " ok" : state.kind === "err" ? " err" : ""}`}
+      onClick={copy}
+      disabled={state.kind === "busy"}
+      title={state.text ?? `Copy today's 0DTE call wall, put wall and gamma flip as a thinkorswim study${target === "futures" ? " in futures prices" : ""}. thinkScript cannot read outside data, so copy again to update.`}
+    >
+      {label}
+    </button>
+  );
 }
 
 // Index or Futures prices: remembered per browser. Storage can be blocked, so every access is guarded.
@@ -146,6 +179,12 @@ export default function LiveMap({ initialTicker, onTicker }: { initialTicker: st
   const [drawer, setDrawer] = useState(false);
   const [fetchedAt, setFetchedAt] = useState<number | null>(null);
   const [priceView, setPriceViewState] = useState<PriceView>(readPriceView);
+  const [view, setViewState] = useState<MapView>(readView);
+  const [positions, setPositions] = usePositions();
+  const setView = (v: MapView) => {
+    setViewState(v);
+    storeView(v);
+  };
   const setPriceView = (v: PriceView) => {
     setPriceViewState(v);
     writePriceView(v);
@@ -219,6 +258,17 @@ export default function LiveMap({ initialTicker, onTicker }: { initialTicker: st
     exps.reload();
     map.reload();
   };
+  // A source picked in Data sources for this ticker (or Stocks, for a typed stock): refresh now instead of at the
+  // next 60 s tick.
+  const reloadMap = map.reload;
+  useEffect(() => {
+    const on = (e: Event) => {
+      const t = (e as CustomEvent<string>).detail;
+      if (t === ticker || (t === "STOCKS" && !pinned.includes(ticker))) reloadMap();
+    };
+    window.addEventListener(SOURCE_CHANGED_EVENT, on);
+    return () => window.removeEventListener(SOURCE_CHANGED_EVENT, on);
+  }, [ticker, reloadMap, pinned]);
 
   // default range: the widest of 2/5/10% that keeps the ladder under ~80 strikes (~45 in Present
   // mode, so each bar stays thick enough to read on a phone)
@@ -234,17 +284,27 @@ export default function LiveMap({ initialTicker, onTicker }: { initialTicker: st
   const rangePct = range ?? autoRange;
   useEffect(() => setRange(null), [ticker]);
 
+  // The positions switch. `m` is always open interest (guidance, alerts, vol drift, top bar). `sm` is what the chart, the
+  // headline, Levels now and the expiry table show: the same map with today's volume added when the switch is on.
+  const volOn = positions === "oi_vol";
+  const volKey = `${ticker}|${selKey}|${signedMode}`;
+  const volQ = useAsync(() => api.map(ticker, selKey.split(",").filter(Boolean), signedMode, "oi_vol").then((d) => ({ key: volKey, d })), [volKey, volOn, map.data], volOn && m !== null);
+  const vm = volOn && m && volQ.data?.key === volKey ? volQ.data.d : null;
+  const volFailed = volOn && !vm && volQ.error !== null;
+  const sm = volOn && !volFailed ? vm : m;
+  const volShown = sm?.positions_used === "oi_vol";
+
   const frozen = m?.frozen_today ?? null;
   const showFrozen = overlay && frozen !== null;
-  const levels: ProfileLevels | null = m
+  const levels: ProfileLevels | null = sm
     ? showFrozen
       ? { call_wall: frozen!.call_wall, put_wall: frozen!.put_wall, nearest_zero_gamma: frozen!.nearest_zero_gamma, zero_gamma: frozen!.nearest_zero_gamma !== null ? [frozen!.nearest_zero_gamma] : [] }
-      : { call_wall: m.levels.call_wall, put_wall: m.levels.put_wall, nearest_zero_gamma: m.levels.nearest_zero_gamma, zero_gamma: m.levels.zero_gamma }
+      : { call_wall: sm.levels.call_wall, put_wall: sm.levels.put_wall, nearest_zero_gamma: sm.levels.nearest_zero_gamma, zero_gamma: sm.levels.zero_gamma }
     : null;
   const curveOn = showCurve && !!m?.signed;
 
   const winH = useWindowHeight();
-  const captionRows = (m && !m.signed ? 1 : 0) + (curveOn ? 1 : 0) + (showFrozen ? 1 : 0);
+  const captionRows = (view === "map" && volOn ? 2 : 0) + (m && !m.signed ? 1 : 0) + (curveOn ? 1 : 0) + (showFrozen ? 1 : 0);
   const magRow = present && !!m?.signed && !!m?.magnitude ? 96 : 0;
   const chartH = present ? Math.max(420, winH - 560 - magRow - captionRows * 26) : Math.max(500, winH - 330 - captionRows * 22);
 
@@ -345,14 +405,46 @@ export default function LiveMap({ initialTicker, onTicker }: { initialTicker: st
   const allOn = selected !== null && expList.length > 0 && selected.length === expList.length;
   const selExps = expList.filter((e) => selected?.includes(e.date));
   const expText = allOn && expList.length > 1 ? `all ${expList.length} expiries` : selExps.length > 0 && selExps.length <= 3 ? selExps.map(expLabel).join(", ") : null;
-  const lead = m ? (m.signed || m.quotes?.usable === false ? m.lead : unsignedLead(m)) : null;
+  const lead = sm ? (sm.signed || sm.quotes?.usable === false ? sm.lead : unsignedLead(sm)) : null;
 
-  const chartPanel = (
+  const viewTabs = <Seg label="Chart view" value={view} onChange={setView} options={VIEW_OPTIONS.map((o) => ({ value: o.value, label: o.label, title: o.title }))} />;
+  const heatTitle: Record<Exclude<MapView, "map">, string> = {
+    board: "GEX by strike and expiry",
+    session: "GEX by strike through the session",
+    profiles: "GEX and charm profiles",
+    pane: "Price beside GEX",
+  };
+
+  // Candle views zoom to the day by default; a picked range shows exactly those strikes.
+  const candleView = view !== "map" && view !== "board";
+  const chartPanel = view !== "map" ? (
     <Panel
       className="chart-panel"
       title={
         <>
-          {m && !m.signed ? "Unsigned exposure by strike" : "GEX by strike"} <span style={{ color: "var(--muted-2)" }}>·</span> <b className="units">{GEX_UNITS}</b>
+          {viewTabs} <span style={{ marginLeft: 10 }}>{heatTitle[view]}</span>
+        </>
+      }
+      right={
+        <Seg
+          label="Strike range"
+          value={candleView && range === null ? "auto" : String(rangePct)}
+          onChange={(v) => setRange(v === "auto" ? null : Number(v))}
+          options={[
+            ...(candleView ? [{ value: "auto", label: "Auto", title: "Zoom to the day's prices" }] : []),
+            ...RANGES.map((r) => ({ value: String(r), label: `±${r}%`, title: `Strikes within ${r}% of spot` })),
+          ]}
+        />
+      }
+    >
+      <HeatPanel ticker={ticker} view={view} positions={positions} setPositions={setPositions} expiries={selKey.split(",").filter(Boolean)} rangePct={candleView && range === null ? Math.max(5, autoRange) : rangePct} fitDay={range === null} fut={conv} height={chartH} refreshKey={m?.as_of ?? null} signedMode={signedMode} />
+    </Panel>
+  ) : (
+    <Panel
+      className="chart-panel"
+      title={
+        <>
+          {viewTabs} <span style={{ marginLeft: 10 }}>{m && !m.signed ? "Unsigned exposure by strike" : "GEX by strike"}</span> <span style={{ color: "var(--muted-2)" }}>·</span> <b className="units">{GEX_UNITS}</b>
         </>
       }
       right={
@@ -382,13 +474,24 @@ export default function LiveMap({ initialTicker, onTicker }: { initialTicker: st
         </>
       }
     >
-      {m && levels ? (
-        <GexProfile map={m} levels={levels} rangePct={rangePct} showCurve={curveOn} frozen={showFrozen} height={chartH} present={present} fut={conv} />
+      <div className="heat-bar">
+        <PositionsSwitch positions={positions} setPositions={setPositions} />
+        {volOn && volQ.loading && !vm && <span className="muted">Loading…</span>}
+      </div>
+      {sm && levels ? (
+        <GexProfile map={sm} levels={levels} rangePct={rangePct} showCurve={curveOn} frozen={showFrozen} height={chartH - 34} present={present} fut={conv} />
       ) : (
         <ProfileSkeleton height={chartH} />
       )}
       {m && captionRows > 0 && (
         <div className="chart-notes">
+          {volOn && (
+            <p>
+              <b>OI + today's volume.</b> {POS_NOTE.oi_vol}
+            </p>
+          )}
+          {volFailed && <p className="warn">Could not add today's volume ({volQ.error?.message}), so this shows open interest.</p>}
+          {volOn && vm && !vm.volume_available && <p className="warn">No volume for today yet (before the open, or this source sends none), so the bars show open interest.</p>}
           {!m.signed && (
             <p>
               <b>{SIDES_NOTE}</b> Both sides show size. {UNSIGNED_NOTE}
@@ -511,6 +614,8 @@ export default function LiveMap({ initialTicker, onTicker }: { initialTicker: st
             },
           ]}
         />
+        <TosCopy ticker={ticker} target={futOn ? "futures" : "index"} />
+        <VoiceAlerts map={m} ticker={ticker} resetKey={`${ticker}|${selKey}|${signedMode}`} fut={conv} />
         <div className="refresh">
           <Countdown remaining={remaining} paused={paused} frac={fetchedAt ? Math.min(1, elapsed / REFRESH_S) : 0} loading={map.loading} />
           <button type="button" className="icon-btn" onClick={() => setPaused((p) => !p)} aria-label={paused ? "Resume auto refresh" : "Pause auto refresh"} title={paused ? "Resume" : "Pause"}>
@@ -524,7 +629,7 @@ export default function LiveMap({ initialTicker, onTicker }: { initialTicker: st
 
       {/* lead */}
       <div className="lead-row">
-        <Lead text={lead} loading={!m && !fatal && !noExpiries} />
+        <Lead text={lead} loading={!sm && !fatal && !noExpiries} />
         {m && (
           <div className="lead-aside">
             {showFrozen ? (
@@ -532,6 +637,7 @@ export default function LiveMap({ initialTicker, onTicker }: { initialTicker: st
             ) : (
               <>Model v{m.model_version}</>
             )}
+            {volShown && <span className="g"> · OI + today's volume</span>}
             <br />
             {expText ?? `${m.by_expiry.length} ${m.by_expiry.length === 1 ? "expiry" : "expiries"}`} · {int(m.coverage.eligible)} contracts
             {conv && (
@@ -558,7 +664,17 @@ export default function LiveMap({ initialTicker, onTicker }: { initialTicker: st
       )}
 
       {fatal ? (
-        <ErrorState error={fatal} onRetry={retryAll} what={`the ${ticker} map`} />
+        <>
+          <ErrorState error={fatal} onRetry={retryAll} what={`the ${ticker} map`} />
+          {ticker && (
+            <p className="source-hint">
+              {ticker} can also come from Schwab, in real time, if you have a Schwab account.{" "}
+              <button type="button" className="linkish" onClick={openSources}>
+                Open Data sources
+              </button>
+            </p>
+          )}
+        </>
       ) : noExpiries ? (
         <div className="state">
           <span className="kicker">No chain</span>
@@ -567,7 +683,7 @@ export default function LiveMap({ initialTicker, onTicker }: { initialTicker: st
         </div>
       ) : present ? (
         <div className="present-stack">
-          <LevelsPanel m={m} levels={levels} frozen={showFrozen} layout="strip" onExplain={() => setDrawer(true)} fut={conv} />
+          <LevelsPanel m={sm} levels={levels} frozen={showFrozen} layout="strip" onExplain={() => setDrawer(true)} fut={conv} />
           {futOn && <FuturesPanel ticker={ticker} f={futData} error={futQ.error} loading={futQ.loading} ov={ov} onOverride={setOverride} />}
           {chartPanel}
           <GuidancePanel ticker={ticker} expiries={selKey} signed={signedMode} asOf={m?.as_of ?? null} range={rangePct} fut={conv} exact={exact} />
@@ -577,9 +693,9 @@ export default function LiveMap({ initialTicker, onTicker }: { initialTicker: st
           {chartPanel}
           <div className="side">
             {futOn && <FuturesPanel ticker={ticker} f={futData} error={futQ.error} loading={futQ.loading} ov={ov} onOverride={setOverride} />}
-            <LevelsPanel m={m} levels={levels} frozen={showFrozen} layout="grid" onExplain={() => setDrawer(true)} fut={conv} />
+            <LevelsPanel m={sm} levels={levels} frozen={showFrozen} layout="grid" onExplain={() => setDrawer(true)} fut={conv} />
             {m && m.vol_drift !== undefined && <VolDriftCard m={m} onExplain={() => setDrawer(true)} />}
-            <ExpiryPanel m={m} exps={expList} />
+            <ExpiryPanel m={sm} exps={expList} />
             {m && m.warnings.length > 0 && (
               <Panel title="Notes">
                 <ul className="warns">
@@ -941,7 +1057,7 @@ function LevelsPanel({
         def: live ? `${GEX_UNITS}, at the live spot` : GEX_UNITS,
       },
     );
-    if (m.dex) tiles.push(dexTile(m.dex, onExplain));
+    if (m.dex) tiles.push(dexTile(m.dex, onExplain, m.positions_used === "oi_vol"));
   } else {
     tiles.push({
       key: "abs",
@@ -955,6 +1071,8 @@ function LevelsPanel({
       def: GEX_UNITS,
     });
   }
+  const smTile = straddleTile(m, fut);
+  if (smTile) tiles.push(smTile);
   // Futures view: price tiles show the futures equivalent large, the index (or ETF) value small. Display only.
   if (fut) {
     const src: Record<string, number | null> = {
@@ -996,7 +1114,12 @@ function LevelsPanel({
   }
   if (layout === "grid" && tiles.length % 2 === 1) tiles[tiles.length - 1].wide = true;
 
-  const title = frozen ? <span className="p">Current market with 10:00 reference levels</span> : m.signed ? "Levels now" : "Unsigned exposure";
+  const title = frozen ? <span className="p">Current market with 10:00 reference levels</span> : (
+    <>
+      {m.signed ? "Levels now" : "Unsigned exposure"}
+      {m.positions_used === "oi_vol" && <span className="g"> · OI + volume</span>}
+    </>
+  );
   const right =
     !frozen && ft ? (
       <span>
@@ -1055,6 +1178,7 @@ function ordinal(n: number): string {
   return `${r}${suf}`;
 }
 function percentileText(mg: Magnitude): string {
+  if (mg.percentile_note) return mg.percentile_note;
   return mg.percentile === null ? `building history (${mg.history_n} of ${mg.history_min})` : `${ordinal(mg.percentile)} (of ${mg.history_n} sessions)`;
 }
 
@@ -1432,7 +1556,48 @@ const DEX_TIP =
 function dexSide(net: number): string {
   return net > 0 ? "call delta exposure larger" : net < 0 ? "put delta exposure larger" : "balanced";
 }
-function dexTile(dx: Dex, onExplain?: () => void): Kpi {
+const SM_TIP =
+  "Expected move: what the 0DTE at-the-money straddle (call + put) costs, the size of move today's options are priced for. It includes the option sellers' premium, so it tends to run larger than the day's actual move. Not a forecast and not one standard deviation. The band is the first valid straddle from 10:00 ET, kept for the day; 'left' is what the straddle charges now. Untested: context only, not a trade call.";
+
+/** Expected move tile (the 0DTE straddle): the day's band, or the live band before 10:00, or why there is none. Null when closed with no band. */
+function straddleTile(m: GexMap, fut: FutConv | null): Kpi | null {
+  const sm = m.straddle_move;
+  if (!sm || sm.phase === "none") return null;
+  const t = m.ticker;
+  const idx = t === "SPX" || t === "NDX";
+  const mv = (v: number) => price(v * (fut?.ratio ?? 1), fut || idx ? 1 : 2); // futures points in the Futures view
+  const label = (
+    <>
+      <i style={{ color: "var(--muted)" }} />
+      Expected move
+      <span className="mag-info" title={SM_TIP} aria-label="What the expected move means">
+        <Icon name="info" size={12} />
+      </span>
+    </>
+  );
+  const b = sm.band;
+  if (!b) {
+    return { key: "sm", label, value: "Not yet", valueClass: "word", valueStyle: { color: "var(--muted)" }, sub: sm.reason_text ?? "no valid 0DTE straddle yet" };
+  }
+  const edge = (v: number) => (fut ? futPx(toFut(v, fut)) : px(v, t));
+  const when = sm.phase === "pre_anchor" ? "live until 10:00" : b.anchored_at ? `at ${nyTime(b.anchored_at)}` : "";
+  const left = !sm.demo && sm.phase === "anchored" && sm.live?.move != null ? ` · ${mv(sm.live.move)} left` : "";
+  return {
+    key: "sm",
+    label,
+    value: `±${mv(b.move)}`,
+    sub: (
+      <>
+        {edge(b.lower)} to {edge(b.upper)}
+        {fut ? ` ${fut.root}` : ""} · {when}
+        {left}
+      </>
+    ),
+    def: sm.demo ? "Demo: priced from the fixture IVs." : `0DTE straddle around ${px(b.spot, t)}.`,
+  };
+}
+
+function dexTile(dx: Dex, onExplain?: () => void, vol = false): Kpi {
   const label = (
     <>
       DEX
@@ -1455,7 +1620,7 @@ function dexTile(dx: Dex, onExplain?: () => void): Kpi {
     ),
     def: (
       <>
-        Net delta ({dexSide(dx.net_usd)}) from {dayShort(dx.oi_date)} open interest, not live flow.
+        Net delta ({dexSide(dx.net_usd)}) from {dayShort(dx.oi_date)} open interest{vol ? " plus today's volume (no buyer or seller side)" : ", not live flow"}.
       </>
     ),
   };

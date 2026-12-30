@@ -1,0 +1,57 @@
+name: Release zip
+
+# Attaches Edge-GEX-Lab-<tag>.zip to a published release: the repo at that tag plus the web page built here,
+# so an install from the zip needs no Node.js. Run it by hand (Actions, Run workflow) to rebuild a release's zip.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, for example v1.5.0"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  zip:
+    name: Build and attach the zip
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+
+    steps:
+      - name: Check out the tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build the web page
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Package
+        run: |
+          case "$TAG" in v[0-9]*) ;; *) echo "unexpected tag: $TAG"; exit 1 ;; esac
+          name="Edge-GEX-Lab-$TAG"
+          mkdir -p "$RUNNER_TEMP/$name"
+          git archive --format=tar HEAD | tar -x -C "$RUNNER_TEMP/$name"
+          mkdir -p "$RUNNER_TEMP/$name/web"
+          cp -r web/dist "$RUNNER_TEMP/$name/web/dist"
+          (cd "$RUNNER_TEMP/$name" && test -f install.bat && test -f web/dist/index.html)
+          (cd "$RUNNER_TEMP" && zip -qr "$name.zip" "$name")
+
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" "$RUNNER_TEMP/Edge-GEX-Lab-$TAG.zip" --clobber

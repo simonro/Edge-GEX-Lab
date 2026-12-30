@@ -1,7 +1,30 @@
 // Typed shapes for the Edge GEX Lab API, contract v1.
 // Times are ISO 8601 UTC strings. GEX values are dollars of delta change per 1% move.
 
-export type FeedKind = "opra" | "indicative" | "cboe_delayed" | "demo";
+export type FeedKind = "opra" | "indicative" | "cboe_delayed" | "schwab" | "demo";
+
+// Data sources panel (GET /api/sources). state: connected | expiring (Schwab, under 2 days of sign-in left) |
+// signed_out | no_keys | not_installed | off | error | standby | cooling (Cboe) | unused | demo.
+export type SourceId = "alpaca" | "schwab" | "cboe" | "occ";
+export interface DataSource {
+  id: SourceId;
+  name: string;
+  required: boolean;
+  state: string;
+  tickers: string[];
+  delay: string;
+  detail: string;
+  setup: string;
+  hours_left?: number | null;
+  last_error?: string | null;
+}
+export interface DataSources {
+  sources: DataSource[];
+  routes: Record<string, SourceId | "demo" | null>; // which source each pinned ticker uses right now
+  // tickers whose source can be picked (SPX: auto, schwab, alpaca), with the saved choice; empty in demo mode
+  choices?: Record<string, { value: "auto" | SourceId; options: ("auto" | SourceId)[] }>;
+  schwab_signin: { available: boolean; local_only: boolean };
+}
 export type Regime = "positive" | "negative" | "neutral";
 export type CaptureStatus = "eligible" | "late" | "invalid" | "missed" | "future";
 
@@ -146,6 +169,8 @@ export interface Magnitude {
   hedge_for_move: { move_pct: number; usd: number }[];
   hedge_for_move_method: string;
   percentile: number | null;
+  /** why there is no percentile (volume on) */
+  percentile_note?: string;
   percentile_value: number;
   percentile_basis: string;
   history_n: number;
@@ -199,7 +224,7 @@ export interface Dex {
 }
 
 export interface OiSource {
-  kind: "occ" | "cboe" | "alpaca" | null;
+  kind: "occ" | "cboe" | "alpaca" | "schwab" | null;
   label: string | null;
   /** inferred: Cboe date inferred as the prior session; matches_alpaca: Cboe numbers equal Alpaca's dated OI; reported: Alpaca. */
   basis: "inferred" | "matches_alpaca" | "reported" | null;
@@ -215,6 +240,10 @@ export interface OiSource {
 
 export interface GexMap {
   ticker: string;
+  /** the positions switch: asked for, and really used ("oi" when there is no volume for today yet) */
+  positions?: HeatPositions;
+  positions_used?: HeatPositions;
+  volume_available?: boolean;
   as_of: string;
   model_version: string;
   /** basis: last_trade (in session), regular_close (market closed: official session close), payload (Cboe),
@@ -248,6 +277,8 @@ export interface GexMap {
   /** null only when the block could not be built; absent from older payloads. */
   vol_drift?: VolDrift | null;
   dex?: Dex | null;
+  /** The day's 0DTE straddle move band (display only). Absent from older payloads. */
+  straddle_move?: StraddleMove | null;
   /** usable false: no valid contract within 10% of spot, so the levels are unavailable, not neutral or zero.
    *  reason "no_live_quotes": no bid, ask or IV anywhere in the selection (Cboe's first minutes after the open). */
   quotes?: { usable: boolean; reason: "no_live_quotes" | "no_usable_contracts" | null; live: number };
@@ -261,6 +292,30 @@ export interface GexMap {
   capture_alert?: { kind: "missing" | "late" | "invalid"; text: string } | null;
   lead: string;
   warnings: string[];
+}
+
+export interface StraddleBand {
+  move: number;
+  spot: number;
+  upper: number;
+  lower: number;
+  expiry: string;
+  strikes: number[];
+  straddles: number[];
+  feed: string;
+  /** ISO time the band was frozen (the first valid straddle at or after 10:00 ET); null before 10:00 (live band). */
+  anchored_at: string | null;
+}
+
+/** phase anchored: band is the day's band. pre_anchor: band is live until 10:00. pending: open, nothing valid yet.
+ *  none: closed with no band today. live.move is what the straddle charges now ("left"). */
+export interface StraddleMove {
+  phase: "anchored" | "pre_anchor" | "pending" | "none";
+  band: StraddleBand | null;
+  live: { move: number | null; at: string | null; reason: string | null } | null;
+  reason: string | null;
+  reason_text: string | null;
+  demo?: boolean;
 }
 
 export interface LiveSpot {
@@ -519,6 +574,28 @@ export interface Study2Results {
   } | null;
 }
 
+// Study 2's primary test since amendment A1 (2026-11-28): trend efficiency against the 10:00 GEX tilt (net / gross).
+export interface Study2Tilt {
+  role: "primary";
+  amendment: string;
+  amended_at: string;
+  measure: string;
+  expected_slope: "negative" | "positive";
+  sessions: number;
+  gate: number;
+  passed: boolean;
+  results: {
+    sessions: number;
+    slope: number | null;
+    ci90: [number, number] | null;
+    tilt_min: number;
+    tilt_max: number;
+    oos: Study2Results["oos"];
+    lead: string;
+    method: string;
+  } | null;
+}
+
 export interface Scorecard {
   /** capture_gate: the gate new captures are judged by; capture_gates: text of each gate by version. */
   protocol: {
@@ -551,9 +628,23 @@ export interface Scorecard {
     excluded_neutral?: number;
     passed: boolean;
     results: Study2Results | null;
+    role?: "secondary";
+    tilt?: Study2Tilt;
   };
   lead: string;
   notes?: string[];
+}
+
+// ---------- GET /api/tos: the day's 0DTE walls and flip as a thinkScript study (display only) ----------
+export interface TosScript {
+  ticker: string;
+  target: "index" | "futures";
+  contract: string | null;
+  date: string;
+  /** level positions logged today (one when the market is closed) */
+  positions: number;
+  first_at: string | null;
+  script: string;
 }
 
 // ---------- GET /api/futures: the Futures view conversion (display only; the map is unchanged) ----------
@@ -589,7 +680,7 @@ export interface FuturesParity {
   spread: number | null;
   option_root: string;
   /** alpaca: live parity spot and Alpaca quotes (SPX since 2026-11-20); cboe: the delayed Cboe file. */
-  source?: "alpaca" | "cboe";
+  source?: "alpaca" | "cboe" | "schwab";
   option_expiry: string | null;
   settlement: "AM";
   as_of: string | null;
@@ -609,7 +700,7 @@ export interface FuturesRatio {
 export interface FuturesOverride {
   price: number;
   index_value: number;
-  index_source: "live_etf_ratio" | "cboe_delayed" | "demo";
+  index_source: "live_etf_ratio" | "cboe_delayed" | "alpaca_parity" | "schwab" | "demo";
   index_time: string | null;
   delayed: boolean;
   basis: number;
@@ -636,4 +727,86 @@ export interface FuturesView {
   warnings: string[];
   as_of: string;
   demo: boolean;
+}
+
+// ---------- heatmap views (/api/heatmap, display only)
+export type HeatView = "board" | "session" | "profiles" | "pane";
+export type HeatPositions = "oi" | "oi_vol";
+
+export interface HeatCandle {
+  t: string;
+  o: number;
+  h: number;
+  l: number;
+  c: number;
+}
+
+export interface HeatLevels {
+  call_wall: number | null;
+  put_wall: number | null;
+  flip: number | null;
+  /** board only: summed call GEX at the call wall and put GEX at the put wall, selected expiries */
+  call_wall_gex?: number | null;
+  put_wall_gex?: number | null;
+}
+
+export interface HeatCandles {
+  bars: HeatCandle[];
+  source: string | null;
+  label: string | null;
+  reason: string | null;
+  open: string | null;
+  close: string | null;
+}
+
+export interface HeatSnapshot {
+  t: string;
+  kind: "live" | "held" | "modeled";
+  gex: (number | null)[];
+  charm: (number | null)[] | null;
+}
+
+export interface HeatMap {
+  ticker: string;
+  view: HeatView;
+  positions: HeatPositions;
+  as_of: string;
+  spot: number;
+  feed: string;
+  stale: boolean;
+  volume_available: boolean;
+  range_pct: number;
+  notes: string[];
+  /** the positions really shown: "oi" when volume was asked for before the open */
+  positions_used?: "oi" | "oi_vol";
+  /** session views: false when the session shown is not the chain's own day, so no minute is modeled */
+  modeled_allowed?: boolean;
+  /** Strikes, highest first. */
+  strikes: number[];
+  levels: HeatLevels;
+  /** board */
+  expiries?: { expiry: string; call: (number | null)[]; put: (number | null)[] }[];
+  /** session, profiles, pane */
+  candles?: HeatCandles;
+  now?: { gex: (number | null)[]; charm: (number | null)[] };
+  /** profiles: "15", "30", "60"; pane: "15" */
+  ago?: Record<string, HeatSnapshot | null>;
+  /** with volume on: the minutes ago left out because the lab has no volume saved from then */
+  ago_no_volume?: number[];
+  /** after the close: the bars, levels and marks come from this saved live minute, not the fresh chain */
+  now_from?: { t: string; reason: string };
+  /** before today's session: the bars use the latest chain and the saved minutes belong to the last session */
+  marks_other_session?: boolean;
+  session?: {
+    times: string[];
+    kind: ("live" | "held" | "modeled")[];
+    spot: number[];
+    /** net[column][strike] */
+    net: (number | null)[][];
+    call_wall: (number | null)[];
+    put_wall: (number | null)[];
+    flip: (number | null)[];
+    coverage: number[];
+    coverage_min: number;
+  };
 }

@@ -3,6 +3,7 @@
 // so screens built from it carry the "Synthetic fixture" badge. Nothing here is market data.
 
 import type {
+  DataSources,
   Bar,
   CaptureRow,
   CaptureStatus,
@@ -965,6 +966,19 @@ function scorecard(): Scorecard {
   };
 }
 
+// ---------- data sources (same shape as the API in demo mode) ----------
+const DEMO_DETAIL = "Demo mode: synthetic fixtures, no source is called.";
+const MOCK_SOURCES: DataSources = {
+  sources: [
+    { id: "alpaca", name: "Alpaca", required: true, state: "demo", tickers: ["SPY", "QQQ", "stocks", "SPX"], delay: "checked on first use", detail: DEMO_DETAIL, setup: "Free Alpaca account: put APCA_API_KEY_ID and APCA_API_SECRET_KEY in .env." },
+    { id: "schwab", name: "Schwab", required: false, state: "demo", tickers: ["NDX", "SPX"], delay: "real time", detail: DEMO_DETAIL, setup: "Optional, needs a Schwab brokerage account and a developer app.", hours_left: null, last_error: null },
+    { id: "cboe", name: "Cboe", required: false, state: "demo", tickers: ["NDX"], delay: "about 15 min", detail: DEMO_DETAIL, setup: "No setup." },
+    { id: "occ", name: "OCC", required: false, state: "demo", tickers: ["open interest"], delay: "prior session", detail: DEMO_DETAIL, setup: "No setup." },
+  ],
+  routes: { SPY: "demo", QQQ: "demo", SPX: "demo", NDX: "demo", STOCKS: "demo" },
+  schwab_signin: { available: false, local_only: true },
+};
+
 // ---------- router ----------
 export async function mockFetch(path: string, init?: RequestInit): Promise<unknown> {
   const url = new URL(path, "http://mock.local");
@@ -982,6 +996,8 @@ export async function mockFetch(path: string, init?: RequestInit): Promise<unkno
       };
       return h;
     }
+    case "/api/sources":
+      return MOCK_SOURCES;
     case "/api/update":
       return { enabled: false, current: "1.1.0", latest: null, available: false, url: "", title: "", checked_at: null, error: null };
     case "/api/tickers":
@@ -1017,6 +1033,8 @@ export async function mockFetch(path: string, init?: RequestInit): Promise<unkno
     }
     case "/api/scorecard":
       return scorecard();
+    case "/api/heatmap":
+      throw new Error("The mock build has no heatmap views: run the API with GEXLAB_DEMO=1 for synthetic ones");
     case "/api/futures":
       throw new Error("The mock build has no Futures view: run the API with GEXLAB_DEMO=1 for a synthetic one");
     default:

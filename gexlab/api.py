@@ -11,12 +11,14 @@ import logging
 from contextlib import asynccontextmanager
 from datetime import date
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
+from pydantic import BaseModel
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
-from gexlab import config, service, update_check
+from gexlab import config, heatmap, service, update_check
+from gexlab.sources import schwab
 from gexlab.sources.base import SourceError
 
 log = logging.getLogger("gexlab.api")
@@ -55,6 +57,59 @@ def health():
     return service.health()
 
 
+@app.get("/api/sources")
+def sources():
+    """Data sources: state, what each powers, setup steps, and which source each pinned ticker uses now."""
+    return service.data_sources()
+
+
+class SourcePref(BaseModel):
+    ticker: str
+    source: str
+
+
+@app.post("/api/sources/pref")
+def source_pref(body: SourcePref):
+    """Pick the live map's source: SPX, SPY, QQQ, or STOCKS for every other stock (auto, schwab, alpaca). JSON only."""
+    try:
+        service.set_source_pref(_ticker(body.ticker), body.source)
+    except SourceError as e:
+        raise HTTPException(e.status or 400, str(e))
+    return service.data_sources()
+
+
+class SchwabLogin(BaseModel):
+    url: str
+
+
+def _signin_allowed(request: Request) -> None:
+    host = request.client.host if request.client else ""
+    if host not in ("127.0.0.1", "::1", "localhost"):
+        raise HTTPException(403, "Schwab sign-in is accepted only from this computer (on a headless server, reach "
+                                 "the lab through an SSH tunnel)")
+
+
+@app.get("/api/sources/schwab/login")
+def schwab_login_url(request: Request):
+    _signin_allowed(request)
+    try:
+        return {"url": schwab.login_url()}
+    except SourceError as e:
+        raise HTTPException(e.status or 400, str(e))
+
+
+@app.post("/api/sources/schwab/login")
+def schwab_login(body: SchwabLogin, request: Request):
+    """Finish the sign-in with the address Schwab redirected to. JSON only, so a foreign page cannot post it."""
+    _signin_allowed(request)
+    try:
+        st = schwab.complete_login(body.url)
+    except SourceError as e:
+        raise HTTPException(e.status or 400, str(e))
+    service.invalidate_chains()      # the next map refresh picks the new source up at once
+    return {"schwab": st, **service.data_sources()}
+
+
 @app.get("/api/update")
 def update():
     """Is a newer release out? From the day-old cache, or one request to GitHub (3 s timeout). Never fails."""
@@ -80,7 +135,8 @@ def expirations(ticker: str):
 
 
 @app.get("/api/map")
-def gex_map(ticker: str, expiries: str | None = None, signed: bool = True):
+def gex_map(ticker: str, expiries: str | None = None, signed: bool = True,
+            positions: str = Query("oi", pattern="^(oi|oi_vol)$")):
     exp = None
     if expiries:
         try:
@@ -88,7 +144,24 @@ def gex_map(ticker: str, expiries: str | None = None, signed: bool = True):
         except ValueError:
             raise HTTPException(400, "expiries must be YYYY-MM-DD, comma separated")
     try:
-        return service.build_map(_ticker(ticker), exp, signed)
+        return service.build_map(_ticker(ticker), exp, signed, positions)
+    except SourceError as e:
+        raise _vendor_error(e)
+
+
+@app.get("/api/heatmap")
+def heatmap_view(ticker: str, view: str = Query("board", pattern="^(board|session|profiles|pane)$"),
+                 positions: str = Query("oi", pattern="^(oi|oi_vol)$"), expiries: str | None = None,
+                 range: float = Query(5, gt=0, le=10)):
+    """Heatmap views beside the map (display only): board, session, profiles or pane."""
+    exp = None
+    if expiries:
+        try:
+            exp = [date.fromisoformat(x.strip()).isoformat() for x in expiries.split(",") if x.strip()]
+        except ValueError:
+            raise HTTPException(400, "expiries must be YYYY-MM-DD, comma separated")
+    try:
+        return heatmap.build(_ticker(ticker), view, positions, exp, range)
     except SourceError as e:
         raise _vendor_error(e)
 
@@ -99,6 +172,15 @@ def futures_view(ticker: str, override_price: float | None = Query(None, gt=0),
     """Futures view conversion for SPX, NDX, SPY and QQQ (display only; the map is unchanged)."""
     try:
         return service.futures_view(_ticker(ticker), override_price, override_basis)
+    except SourceError as e:
+        raise _vendor_error(e)
+
+
+@app.get("/api/tos")
+def tos_script(ticker: str, target: str = Query("index", pattern="^(index|futures)$")):
+    """thinkorswim study with the day's 0DTE call wall, put wall and gamma flip (display only)."""
+    try:
+        return service.tos_script(_ticker(ticker), target)
     except SourceError as e:
         raise _vendor_error(e)
 

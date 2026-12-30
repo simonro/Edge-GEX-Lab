@@ -1,0 +1,799 @@
+"""Optional Schwab source (2026-11-30): parsing, sign-in state, live-map routing with fallback, the sign-in guard.
+Synthetic payloads only; conftest keeps the machine's real Schwab keys and sign-in out of every test."""
+import json
+import sqlite3
+from datetime import date, datetime, timedelta, timezone
+
+import pytest
+from fastapi.testclient import TestClient
+
+from gexlab import config, service
+from gexlab.engine.calendar import NY, TradingCalendar
+from gexlab.models import Chain, Spot
+from unittest.mock import MagicMock
+from gexlab.sources import schwab
+from gexlab.sources.base import SourceError
+
+UTC = timezone.utc
+CAL = TradingCalendar.weekdays(date(2026, 10, 1), date(2026, 12, 31))
+AS_OF = datetime(2026, 11, 20, 11, 30, tzinfo=NY).astimezone(UTC)
+MS = int(AS_OF.timestamp() * 1000)
+
+
+def opt(sym, strike, put_call, **kw):
+    o = {"symbol": sym, "strikePrice": strike, "putCall": put_call, "bid": 20.0, "ask": 21.0, "openInterest": 500,
+         "volatility": 15.0, "settlementType": "P", "quoteTimeInLong": MS, "multiplier": 100.0,
+         "nonStandard": False, "mini": False}
+    o.update(kw)
+    return o
+
+
+def payload(**over):
+    calls = {"2026-11-23:3": {"7000.0": [opt("SPXW  261123C07000000", 7000, "CALL")],
+                              "4000.0": [opt("SPXW  261123C04000000", 4000, "CALL")],          # outside +-20%
+                              "7050.0": [opt("SPXW  261123C07050000", 7050, "CALL", nonStandard=True)]},
+             "2026-12-18:28": {"7000.0": [opt("SPX   261218C07000000", 7000, "CALL", settlementType="A")]}}
+    puts = {"2026-11-23:3": {"7000.0": [opt("SPXW  261123P07000000", 7000, "PUT", bid=0.0, ask=0.0,
+                                            volatility=18.0, openInterest=300)],
+                             "6950.0": [opt("SPXW  261123P06950000", 6950, "PUT", bid=0.0, ask=0.0,
+                                            volatility=-999.0)]},
+            "2026-11-27:7": {"7000.0": [opt("SPX   261127P07000000", 7000, "PUT", settlementType="A")]}}
+    p = {"status": "SUCCESS", "underlying": {"last": 7010.0, "tradeTime": MS, "quoteTime": MS},
+         "underlyingPrice": 7010.0, "callExpDateMap": calls, "putExpDateMap": puts}
+    p.update(over)
+    return json.dumps(p).encode()
+
+
+def tokens(path, issued: datetime):
+    con = sqlite3.connect(path)
+    con.execute("create table schwabdev (refresh_token_issued text)")
+    con.execute("insert into schwabdev values (?)", (issued.isoformat(),))
+    con.commit()
+    con.close()
+
+
+def keys(monkeypatch):
+    monkeypatch.setenv("SCHWAB_APP_KEY", "k" * 32)
+    monkeypatch.setenv("SCHWAB_APP_SECRET", "s" * 16)
+
+
+# ---------------------------------------------------------------- parsing
+
+def test_parse_chain_maps_symbols_settlement_oi_and_iv(monkeypatch):
+    monkeypatch.setattr(config, "WINDOW_DAYS", 7) # to ensure the 7 day test passes when WINDOW_DAYS is past 7 days
+    ch = schwab.parse_chain("SPX", payload(), AS_OF, CAL)
+    by = {c.symbol: c for c in ch.contracts}
+    assert ch.feed == "schwab" and ch.spot.price == 7010.0 and ch.oi_source == "schwab"
+    assert "SPXW261123C07000000" in by                       # spaces removed: the OCC key every source shares
+    assert "SPXW261123C04000000" not in by                   # outside the +-20% fetch band
+    assert "SPXW261123C07050000" not in by                   # non-standard deliverable skipped
+    assert "SPX261218C07000000" not in by                    # beyond the 7-day window
+    assert by["SPX261127P07000000"].settlement == "AM"       # SPX monthly root settles AM
+    assert by["SPXW261123C07000000"].settlement == "PM"
+    call = by["SPXW261123C07000000"]
+    assert call.iv_source == "solved_mid" and call.oi == 500 and call.oi_basis == "reported"
+    put = by["SPXW261123P07000000"]
+    assert put.iv == pytest.approx(0.18) and put.iv_source == "schwab" and put.invalid_reason is None
+    assert by["SPXW261123P06950000"].iv is None              # -999 is Schwab's "no value"
+    assert ch.oi_date == "2026-11-19" and ch.oi_info["label"] == "OI: Schwab (Nov 19, prior session)"
+
+
+def test_parse_chain_refuses_a_failed_answer():
+    with pytest.raises(SourceError):
+        schwab.parse_chain("SPX", payload(status="FAILED"), AS_OF, CAL)
+    with pytest.raises(SourceError):
+        schwab.parse_chain("SPX", payload(underlying={}, underlyingPrice=0), AS_OF, CAL)
+
+
+def test_index_symbols_take_a_dollar_sign():
+    assert schwab.market_symbol("spx") == "$SPX" and schwab.market_symbol("NDX") == "$NDX"
+    assert schwab.market_symbol("QQQ") == "QQQ"
+
+
+# ---------------------------------------------------------------- sign-in state
+
+def test_status_walks_from_no_keys_to_connected(monkeypatch, tmp_path):
+    assert schwab.status()["state"] == "no_keys" and not schwab.connected()
+    keys(monkeypatch)
+    assert schwab.status()["state"] == "signed_out"
+    now = datetime.now(UTC)
+    tokens(schwab.tokens_path(), now - timedelta(days=1))
+    st = schwab.status()
+    assert st["state"] == "connected" and 143 < st["hours_left"] < 145 and schwab.connected()
+
+
+def test_status_warns_two_days_out_and_steps_aside_two_hours_out(monkeypatch):
+    keys(monkeypatch)
+    now = datetime.now(UTC)
+    tokens(schwab.tokens_path(), now - timedelta(days=6))
+    assert schwab.status()["state"] == "expiring" and schwab.connected()
+    assert schwab.status(now=now + timedelta(hours=23))["state"] == "signed_out"
+
+
+def test_keys_come_from_the_shared_env_file(monkeypatch, tmp_path):
+    f = tmp_path / "other.env"
+    f.write_text("SCHWAB_APP_KEY=abcd\nSCHWAB_APP_SECRET=efgh\nSCHWAB_CALLBACK_URL=https://127.0.0.1:8182\n")
+    monkeypatch.setenv("SCHWAB_ENV_FILE", str(f))
+    c = schwab.load_credentials()
+    assert c.callback == "https://127.0.0.1:8182" and "abcd" not in repr(c)
+
+
+def test_shared_env_file_can_be_named_in_the_project_env(monkeypatch, tmp_path):
+    other = tmp_path / "trader.env"
+    other.write_text("SCHWAB_APP_KEY=abcd\nSCHWAB_APP_SECRET=efgh\n")
+    own = tmp_path / "own.env"
+    own.write_text(f"SCHWAB_ENV_FILE={other}\n")
+    monkeypatch.setattr(schwab, "PROJECT_ENV", own)
+    c = schwab.load_credentials()
+    assert c is not None and c.key == "abcd" and c.callback == "https://127.0.0.1"
+
+
+def test_own_keys_get_their_own_signin_file_and_shared_keys_share(monkeypatch, tmp_path):
+    monkeypatch.delenv("SCHWAB_TOKENS_DB")
+    keys(monkeypatch)
+    assert schwab.tokens_path().name == "edge-gex-lab.db"        # never another app's file
+    monkeypatch.delenv("SCHWAB_APP_KEY")
+    monkeypatch.delenv("SCHWAB_APP_SECRET")
+    other = tmp_path / "trader.env"
+    other.write_text("SCHWAB_APP_KEY=abcd\nSCHWAB_APP_SECRET=efgh\n")
+    monkeypatch.setenv("SCHWAB_ENV_FILE", str(other))
+    assert schwab.tokens_path().name == "tokens.db"              # the app whose keys these are signs in there
+    other.write_text("SCHWAB_APP_KEY=abcd\nSCHWAB_APP_SECRET=efgh\nSCHWAB_TOKENS_DB=~/x/trader.db\n")
+    assert schwab.tokens_path().name == "trader.db"
+
+
+def test_any_schwab_error_falls_back_and_backs_off(monkeypatch):
+    def locked(t, as_of):
+        import sqlite3
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(schwab, "fetch_raw", locked)
+    with pytest.raises(SourceError, match="OperationalError"):
+        schwab.fetch_chain("SPX", AS_OF, CAL)
+    assert schwab.cooling_down("SPX") and schwab.cooldown_s("SPX") == 60
+    schwab._FAILS["SPX"]["failed_at"] = 1.0                       # cooldown over: try again, fail again
+    with pytest.raises(SourceError):
+        schwab.fetch_chain("SPX", AS_OF, CAL)
+    assert schwab.cooldown_s("SPX") == 120
+    schwab._FAILS["SPX"]["fails"] = 50
+    assert schwab.cooldown_s("SPX") == config.SCHWAB_FAIL_COOLDOWN_MAX_S
+
+
+def test_service_falls_back_on_an_unexpected_schwab_error(monkeypatch):
+    monkeypatch.setattr(schwab, "connected", lambda: True)
+    monkeypatch.setattr(schwab, "fetch_raw", lambda *a: (_ for _ in ()).throw(ValueError("bad callback")))
+    monkeypatch.setattr(service.cboe, "fetch_chain", lambda *a, **k: _stub_chain("cboe_delayed"))
+    ch = service.fetch_chain("NDX", "low", now=AS_OF, cal=CAL)
+    assert ch.feed == "cboe_delayed" and "Schwab is unavailable" in ch.warnings[0]
+
+
+def test_every_ticker_routes_to_schwab_by_default_and_a_list_limits_it(monkeypatch):
+    monkeypatch.setattr(config, "SCHWAB_ALL", True)            # the default; a GEXLAB_SCHWAB_TICKERS in the shell is not
+    assert all(config.schwab_serves(t) for t in ("SPX", "NDX", "SPY", "QQQ", "aapl"))
+    monkeypatch.setattr(config, "SCHWAB_ALL", False)
+    monkeypatch.setattr(config, "SCHWAB_TICKERS", {"SPX", "NDX"})
+    assert config.schwab_serves("SPX") and not config.schwab_serves("SPY") and not config.schwab_serves("AAPL")
+    assert schwab.status()["tickers"] == ["NDX", "SPX"]
+
+
+def test_turned_off_by_env(monkeypatch):
+    keys(monkeypatch)
+    monkeypatch.setattr(config, "SCHWAB_DISABLED", True)
+    assert schwab.status()["state"] == "off"
+
+
+# ---------------------------------------------------------------- routing
+
+def _stub_chain(feed):
+    return Chain(ticker="SPX", as_of=AS_OF, spot=Spot(7010.0, AS_OF, feed), feed=feed, contracts=[])
+
+
+def test_live_map_uses_schwab_when_connected(monkeypatch):
+    monkeypatch.setattr(schwab, "connected", lambda: True)
+    monkeypatch.setattr(schwab, "fetch_chain", lambda t, now, cal: schwab.parse_chain(t, payload(), now, cal))
+    monkeypatch.setattr(service.cboe, "fetch_chain", lambda *a, **k: pytest.fail("Cboe must not be called"))
+    ch = service.fetch_chain("SPX", "low", now=AS_OF, cal=CAL)
+    assert ch.feed == "schwab" and ch.contracts and ch.contracts[0].gamma is not None
+
+
+def test_schwab_failure_falls_back_with_a_warning(monkeypatch):
+    monkeypatch.setattr(schwab, "connected", lambda: True)
+
+    def boom(*a):
+        raise SourceError("Schwab answered 500", status=500)
+
+    monkeypatch.setattr(schwab, "fetch_chain", boom)
+    monkeypatch.setattr(service.cboe, "fetch_chain", lambda *a, **k: _stub_chain("cboe_delayed"))
+    ch = service.fetch_chain("SPX", "low", now=AS_OF, cal=CAL)
+    assert ch.feed == "cboe_delayed" and "Schwab is unavailable (Schwab answered 500)" in ch.warnings[0]
+
+
+@pytest.mark.parametrize("kw", [{"priority": "high"}, {"strict": True}])
+def test_recorder_and_strict_runs_never_use_schwab(monkeypatch, kw):
+    monkeypatch.setattr(schwab, "connected", lambda: True)
+    monkeypatch.setattr(schwab, "fetch_chain", lambda *a: pytest.fail("the recorder must not use Schwab"))
+    monkeypatch.setattr(service.cboe, "fetch_chain", lambda *a, **k: _stub_chain("cboe_delayed"))
+    assert service.fetch_chain("SPX", now=AS_OF, cal=CAL, **kw).feed == "cboe_delayed"
+
+
+def test_fetch_failure_starts_a_cooldown(monkeypatch):
+    def bad(t, as_of):
+        raise SourceError("Schwab answered 503", status=503)
+
+    monkeypatch.setattr(schwab, "fetch_raw", bad)
+    with pytest.raises(SourceError):
+        schwab.fetch_chain("SPX", AS_OF, CAL)
+    assert schwab.cooling_down("SPX")
+    monkeypatch.setattr(schwab, "fetch_raw", lambda *a: pytest.fail("no call while cooling down"))
+    with pytest.raises(SourceError):
+        schwab.fetch_chain("SPX", AS_OF, CAL)
+
+
+def test_data_sources_say_which_source_serves_each_ticker(monkeypatch):
+    monkeypatch.delenv("GEXLAB_DEMO", raising=False)
+    d = service.data_sources()
+    ids = [s["id"] for s in d["sources"]]
+    assert ids == ["alpaca", "schwab", "cboe", "occ"] and all(s["setup"] for s in d["sources"])
+    assert d["routes"]["NDX"] == "cboe" and not d["schwab_signin"]["available"]
+    keys(monkeypatch)
+    tokens(schwab.tokens_path(), datetime.now(UTC) - timedelta(days=1))
+    d = service.data_sources()
+    assert d["routes"]["SPX"] == "schwab" and d["routes"]["NDX"] == "schwab" and d["schwab_signin"]["available"]
+
+
+# ---------------------------------------------------------------- sign-in endpoints
+
+def _client(host):
+    from gexlab.api import app
+    return TestClient(app, base_url="http://127.0.0.1:8240", client=(host, 50000))
+
+
+def test_signin_is_refused_from_another_computer(monkeypatch):
+    keys(monkeypatch)
+    r = _client("192.168.1.50").post("/api/sources/schwab/login", json={"url": "https://127.0.0.1/?code=x"})
+    assert r.status_code == 403
+
+
+def test_signin_link_and_a_bad_paste(monkeypatch):
+    keys(monkeypatch)
+    c = _client("127.0.0.1")
+    url = c.get("/api/sources/schwab/login").json()["url"]
+    assert url.startswith(config.SCHWAB_AUTHORIZE_URL) and "redirect_uri=https%3A%2F%2F127.0.0.1" in url
+    r = c.post("/api/sources/schwab/login", json={"url": "https://evil.invalid/?code=abc"})
+    assert r.status_code == 400 and "Paste the whole address" in r.json()["detail"]
+    assert c.post("/api/sources/schwab/login", json={"url": "https://127.0.0.1/?nocode=1"}).status_code == 400
+
+
+def test_sources_endpoint_in_demo(monkeypatch):
+    monkeypatch.setenv("GEXLAB_DEMO", "1")
+    d = _client("127.0.0.1").get("/api/sources").json()
+    assert {s["state"] for s in d["sources"]} == {"demo"} and set(d["routes"].values()) == {"demo"}
+
+
+# ---------------------------------------------------------------- Futures view (2026-12-01)
+
+def _ndx_quarterly(spot=27400.0):
+    from gexlab.engine import bsm
+    from gexlab.engine.calendar import time_to_expiry
+    dec = date(2026, 12, 18)
+    T = time_to_expiry(AS_OF, dec, "AM")
+    out = {}
+    for i in range(-12, 13):
+        k = spot - spot % 50 + 50 * i
+        for cp, px in (("C", bsm.call_price(spot, k, T, 0.04, 0.2, 0.007)), ("P", bsm.put_price(spot, k, T, 0.04, 0.2, 0.007))):
+            out[f"NDX{dec:%y%m%d}{cp}{int(k * 1000):08d}"] = {"latestQuote": {"bp": px - 1, "ap": px + 1}}
+    return Spot(spot, AS_OF, "schwab", basis="last_trade"), out
+
+
+def test_ndx_futures_view_uses_schwab_when_connected(monkeypatch):
+    from gexlab import futures as F
+    F._RATIO_CACHE.clear()
+    F._BASIS_HIST.clear()
+    monkeypatch.setattr(service, "utc_now", lambda: AS_OF)
+    monkeypatch.setattr(service, "get_calendar", lambda now=None: CAL)
+    monkeypatch.setattr(schwab, "connected", lambda: True)
+    monkeypatch.setattr(service, "cached_chain", lambda t: (_stub_chain("schwab"), None, False))
+    monkeypatch.setattr(schwab, "quarterly_quotes", lambda *a: _ndx_quarterly())
+    monkeypatch.setattr(service.cboe, "fetch_raw", lambda *a, **k: pytest.fail("Cboe must not be called"))
+    out = service.futures_view("NDX")
+    assert out["available"] and out["parity"]["source"] == "schwab" and out["basis"]["source"] == "parity"
+    assert 0 < out["convert"]["basis"] < 200
+
+
+def test_ndx_futures_view_falls_back_when_schwab_fails(monkeypatch):
+    monkeypatch.setattr(service, "utc_now", lambda: AS_OF)
+    monkeypatch.setattr(service, "get_calendar", lambda now=None: CAL)
+    monkeypatch.setattr(schwab, "connected", lambda: True)
+    monkeypatch.setattr(service, "cached_chain", lambda t: (_stub_chain("schwab"), None, False))
+
+    def boom(*a):
+        raise SourceError("Schwab answered 500")
+
+    monkeypatch.setattr(schwab, "quarterly_quotes", boom)
+    called = {}
+
+    def cboe_raw(*a, **k):
+        called["cboe"] = True
+        raise SourceError("Cboe HTTP 403", status=403)
+
+    monkeypatch.setattr(service.cboe, "fetch_raw", cboe_raw)
+    with pytest.raises(SourceError):
+        service.futures_view("NDX")
+    assert called["cboe"]
+
+
+# ---------------------------------------------------------------- source picker (2026-12-01)
+
+class _FakeAlpaca:
+    def __init__(self, *a, **k):
+        pass
+
+    def fetch_chain(self, ticker, now, cal, strict=False, oi_overlay=None):
+        return _stub_chain("opra")
+
+
+@pytest.mark.alpaca_index
+def test_every_ticker_but_ndx_has_a_choice():
+    for t in ("SPX", "SPY", "QQQ", "AAPL"):
+        assert service.source_choices(t) == ["schwab", "alpaca"]
+    assert service.source_choices("NDX") == []                 # Schwab or nothing since Cboe's block
+
+
+@pytest.mark.alpaca_index
+def test_picking_alpaca_keeps_spx_off_schwab(monkeypatch):
+    monkeypatch.setattr(schwab, "connected", lambda: True)
+    monkeypatch.setattr(schwab, "fetch_chain", lambda *a: pytest.fail("Alpaca was picked"))
+    monkeypatch.setattr(service, "AlpacaSource", _FakeAlpaca)
+    service.set_source_pref("SPX", "alpaca")
+    assert service.source_pref("SPX") == "alpaca"
+    assert service.fetch_chain("SPX", "low", now=AS_OF, cal=CAL).feed == "opra"
+    service.set_source_pref("SPX", "auto")
+    assert service.source_pref("SPX") == "auto"
+
+
+@pytest.mark.alpaca_index
+def test_picking_schwab_while_signed_out_says_so(monkeypatch):
+    keys(monkeypatch)
+    monkeypatch.setattr(service, "AlpacaSource", _FakeAlpaca)
+    service.set_source_pref("SPX", "schwab")
+    ch = service.fetch_chain("SPX", "low", now=AS_OF, cal=CAL)
+    assert ch.feed == "opra" and ch.warnings[0].startswith("Schwab is unavailable (Schwab is chosen for SPX")
+
+
+@pytest.mark.alpaca_index
+def test_routes_and_choices_follow_the_pick(monkeypatch):
+    monkeypatch.delenv("GEXLAB_DEMO", raising=False)
+    monkeypatch.setenv("APCA_API_KEY_ID", "test")
+    monkeypatch.setenv("APCA_API_SECRET_KEY", "test")
+    keys(monkeypatch)
+    tokens(schwab.tokens_path(), datetime.now(UTC) - timedelta(days=1))
+    d = service.data_sources()
+    both = {"value": "auto", "options": ["auto", "schwab", "alpaca"]}
+    assert d["routes"]["SPX"] == "schwab" and d["choices"] == {"SPY": both, "QQQ": both, "SPX": both, "STOCKS": both}
+    assert d["routes"]["SPY"] == "schwab" and d["routes"]["QQQ"] == "schwab"
+    service.set_source_pref("SPX", "alpaca")
+    d = service.data_sources()
+    assert d["routes"]["SPX"] == "alpaca" and d["routes"]["NDX"] == "schwab" and d["choices"]["SPX"]["value"] == "alpaca"
+
+
+@pytest.mark.alpaca_index
+def test_pref_endpoint_refuses_tickers_without_a_choice(monkeypatch):
+    monkeypatch.delenv("GEXLAB_DEMO", raising=False)
+    c = _client("127.0.0.1")
+    assert c.post("/api/sources/pref", json={"ticker": "NDX", "source": "alpaca"}).status_code == 400
+    assert c.post("/api/sources/pref", json={"ticker": "SPX", "source": "cboe"}).status_code == 400
+    r = c.post("/api/sources/pref", json={"ticker": "spx", "source": "alpaca"})
+    assert r.status_code == 200 and r.json()["choices"]["SPX"]["value"] == "alpaca"
+
+
+@pytest.mark.alpaca_index
+def test_one_stocks_choice_moves_every_typed_stock(monkeypatch):
+    monkeypatch.setattr(schwab, "connected", lambda: True)
+    monkeypatch.setattr(service, "AlpacaSource", _FakeAlpaca)
+    service.set_source_pref("STOCKS", "alpaca")
+    assert service.source_pref("AAPL") == service.source_pref("tsla") == "alpaca"
+    assert service.source_pref("SPY") == service.source_pref("SPX") == "auto"      # pinned chips keep their own
+    monkeypatch.setattr(schwab, "fetch_chain", lambda *a: pytest.fail("Stocks is set to Alpaca"))
+    assert service.fetch_chain("AAPL", "low", now=AS_OF, cal=CAL).feed == "opra"
+    service.set_source_pref("STOCKS", "auto")
+    assert service.source_pref("AAPL") == "auto"
+
+
+def test_a_single_stock_cannot_get_its_own_choice(monkeypatch):
+    monkeypatch.delenv("GEXLAB_DEMO", raising=False)
+    c = _client("127.0.0.1")
+    r = c.post("/api/sources/pref", json={"ticker": "AAPL", "source": "alpaca"})
+    assert r.status_code == 400 and "STOCKS" in r.json()["detail"]
+    r = c.post("/api/sources/pref", json={"ticker": "stocks", "source": "alpaca"})
+    assert r.status_code == 200 and r.json()["choices"]["STOCKS"]["value"] == "alpaca"
+    assert list(r.json()["routes"]) == ["SPY", "QQQ", "SPX", "NDX", "STOCKS"]
+
+
+def test_a_saved_1_7_1_per_stock_choice_is_ignored():
+    config.SOURCE_PREFS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    config.SOURCE_PREFS_FILE.write_text(json.dumps({"AAPL": "alpaca"}), encoding="utf-8")
+    assert service.source_pref("AAPL") == "auto"
+
+
+def test_stocks_change_drops_cached_stock_maps_and_candles_only(monkeypatch):
+    from gexlab import heatmap
+    service._CHAINS.update({"AAPL": object(), "SPY": object()})
+    heatmap._CANDLES.update({"AAPL": {}, "SPY": {}})
+    try:
+        service.set_source_pref("STOCKS", "alpaca")
+        assert "AAPL" not in service._CHAINS and "SPY" in service._CHAINS
+        assert "AAPL" not in heatmap._CANDLES and "SPY" in heatmap._CANDLES
+    finally:
+        service._CHAINS.clear()
+        heatmap._CANDLES.clear()
+
+
+def test_list_mode_ignores_a_saved_stocks_choice(monkeypatch):
+    service.set_source_pref("STOCKS", "alpaca")
+    monkeypatch.setattr(config, "SCHWAB_ALL", False)
+    monkeypatch.setattr(config, "SCHWAB_TICKERS", {"SPX", "NDX", "AAPL"})
+    assert service.source_pref("AAPL") == "auto"                # no Stocks row in list mode to undo it
+    assert "STOCKS" not in service.data_sources()["routes"]
+
+
+def test_a_write_prunes_keys_nothing_reads():
+    config.SOURCE_PREFS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    config.SOURCE_PREFS_FILE.write_text(json.dumps({"AAPL": "alpaca", "stocks": "alpaca", "SPX": "alpaca"}),
+                                        encoding="utf-8")
+    service.set_source_pref("STOCKS", "schwab")
+    assert json.loads(config.SOURCE_PREFS_FILE.read_text(encoding="utf-8")) == {"SPX": "alpaca", "STOCKS": "schwab"}
+
+
+def test_no_stocks_choice_when_schwab_is_limited_to_a_list(monkeypatch):
+    monkeypatch.setattr(config, "SCHWAB_ALL", False)
+    monkeypatch.setattr(config, "SCHWAB_TICKERS", {"SPX", "NDX"})
+    assert "STOCKS" not in service.data_sources()["choices"]
+
+
+# ---------------------------------------------------------------- pre-release audit fixes (2026-12-02)
+
+def test_own_keys_never_take_the_shared_apps_signin_file_or_callback(monkeypatch, tmp_path):
+    monkeypatch.delenv("SCHWAB_TOKENS_DB")
+    other = tmp_path / "trader.env"
+    other.write_text("SCHWAB_APP_KEY=abcd\nSCHWAB_APP_SECRET=efgh\nSCHWAB_TOKENS_DB=~/x/trader.db\n"
+                     "SCHWAB_CALLBACK_URL=https://127.0.0.1:8182\n")
+    own = tmp_path / "own.env"
+    own.write_text(f"SCHWAB_APP_KEY={'k' * 32}\nSCHWAB_APP_SECRET={'s' * 16}\nSCHWAB_ENV_FILE={other}\n")
+    monkeypatch.setattr(schwab, "PROJECT_ENV", own)
+    c = schwab.load_credentials()
+    assert not c.shared and c.key == "k" * 32 and c.callback == "https://127.0.0.1"
+    assert schwab.tokens_path(c).name == "edge-gex-lab.db"      # never the other app's file
+
+
+def test_shared_keys_take_the_shared_apps_callback_over_the_copied_example(monkeypatch, tmp_path):
+    other = tmp_path / "trader.env"
+    other.write_text("SCHWAB_APP_KEY=abcd\nSCHWAB_APP_SECRET=efgh\nSCHWAB_CALLBACK_URL=https://127.0.0.1:8182\n")
+    own = tmp_path / "own.env"
+    own.write_text(f"SCHWAB_APP_KEY=\nSCHWAB_CALLBACK_URL=https://127.0.0.1\nSCHWAB_ENV_FILE={other}\n")
+    monkeypatch.setattr(schwab, "PROJECT_ENV", own)
+    c = schwab.load_credentials()
+    assert c.shared and c.callback == "https://127.0.0.1:8182"
+
+
+def test_one_failing_index_leaves_the_other_on_schwab(monkeypatch):
+    def ndx_breaks(t, as_of, dates=None):
+        if t == "NDX":
+            raise SourceError("Schwab returned no NDX contracts")
+        return payload()
+
+    monkeypatch.setattr(schwab, "fetch_raw", ndx_breaks)
+    for _ in range(2):
+        schwab._FAILS.get("NDX", {}).update(failed_at=1.0)      # cooldown over: NDX tries and fails again
+        with pytest.raises(SourceError):
+            schwab.fetch_chain("NDX", AS_OF, CAL)
+        assert schwab.fetch_chain("SPX", AS_OF, CAL).feed == "schwab"
+    assert schwab.cooling_down("NDX") and not schwab.cooling_down("SPX")
+    assert schwab.cooldown_s("NDX") == 120                     # SPX's success did not reset NDX's backoff
+
+
+@pytest.mark.alpaca_index
+def test_auto_mode_warns_on_every_refresh_while_cooling_down(monkeypatch):
+    monkeypatch.setattr(schwab, "connected", lambda: True)
+    schwab._fail("SPX", "Schwab answered 500")
+    use, why = service._use_schwab("SPX")
+    assert not use and why == "Schwab answered 500"
+    monkeypatch.setattr(service, "AlpacaSource", _FakeAlpaca)
+    monkeypatch.setattr(schwab, "fetch_chain", lambda *a: pytest.fail("cooling down"))
+    ch = service.fetch_chain("SPX", "low", now=AS_OF, cal=CAL)
+    assert "Schwab is unavailable (Schwab answered 500)" in ch.warnings[0]
+
+
+def test_dropping_a_chain_waits_for_a_refresh_in_flight():
+    import threading
+    lock = service._LOCKS.setdefault("SPX", threading.Lock())
+    lock.acquire()                                             # a refresh is fetching SPX
+    service._CHAINS["SPX"] = "old source"
+    t = threading.Thread(target=service.invalidate_chains, args=(["SPX"],))
+    t.start()
+    t.join(0.2)
+    assert t.is_alive() and service._CHAINS["SPX"] == "old source"
+    lock.release()                                             # the refresh stores its chain, then the drop runs
+    t.join(2)
+    assert "SPX" not in service._CHAINS
+
+
+@pytest.mark.alpaca_index
+@pytest.mark.parametrize("text", ['["SPX"]', "5", '"schwab"'])
+def test_a_hand_edited_prefs_file_reads_as_auto(text):
+    config.SOURCE_PREFS_FILE.write_text(text, encoding="utf-8")
+    assert service.source_pref("SPX") == "auto"
+    service._use_schwab("SPX")
+
+
+def test_a_map_cooldown_does_not_turn_off_the_futures_view(monkeypatch):
+    from gexlab import futures as F
+    F._RATIO_CACHE.clear()
+    F._BASIS_HIST.clear()
+    monkeypatch.setattr(service, "utc_now", lambda: AS_OF)
+    monkeypatch.setattr(service, "get_calendar", lambda now=None: CAL)
+    monkeypatch.setattr(schwab, "connected", lambda: True)
+    schwab._fail("NDX", "Schwab request failed (ReadTimeout)")   # the map's NDX fetch timed out
+    monkeypatch.setattr(service, "cached_chain", lambda t: (_stub_chain("schwab"), None, False))
+    monkeypatch.setattr(schwab, "quarterly_quotes", lambda *a: _ndx_quarterly())
+    monkeypatch.setattr(service.cboe, "fetch_raw", lambda *a, **k: pytest.fail("Cboe must not be called"))
+    assert service.futures_view("NDX")["parity"]["source"] == "schwab"
+
+
+# ---------------------------------------------------------------- ETFs and stocks on Schwab (2026-12-21)
+
+STOCK_CLOSED = datetime(2026, 11, 20, 18, 30, tzinfo=NY).astimezone(UTC)     # after hours, same session
+
+
+def stock_payload(last=700.0, **over):
+    calls = {"2026-11-23:3": {"700.0": [opt("SPY   261123C00700000", 700, "CALL", bid=4.0, ask=4.2)],
+                              "705.0": [opt("SPY   261123C00705000", 705, "CALL", bid=1.9, ask=2.0)]}}
+    puts = {"2026-11-23:3": {"700.0": [opt("SPY   261123P00700000", 700, "PUT", bid=3.8, ask=4.0)],
+                             "695.0": [opt("SPY2  261123P00695000", 695, "PUT")]}}          # adjusted root: skipped
+    p = {"status": "SUCCESS", "underlying": {"last": last, "tradeTime": MS, "quoteTime": MS},
+         "underlyingPrice": last, "callExpDateMap": calls, "putExpDateMap": puts}
+    p.update(over)
+    return json.dumps(p).encode()
+
+
+def test_stock_chain_parses_in_session():
+    ch = schwab.parse_chain("SPY", stock_payload(), AS_OF, CAL)
+    syms = {c.symbol for c in ch.contracts}
+    assert ch.spot.price == 700.0 and ch.spot.basis == "last_trade"
+    assert syms == {"SPY261123C00700000", "SPY261123C00705000", "SPY261123P00700000"}
+    assert all(c.settlement == "PM" and c.oi == 500 for c in ch.contracts)
+
+
+def test_stock_spot_after_the_close_is_the_regular_close_not_an_after_hours_print():
+    ch = schwab.parse_chain("SPY", stock_payload(last=712.0), STOCK_CLOSED, CAL, close_price=701.5)
+    assert ch.spot.price == 701.5 and ch.spot.basis == "regular_close"
+    assert ch.spot.ts == CAL.last_close(STOCK_CLOSED)
+
+
+def test_stock_after_the_close_without_a_regular_close_falls_back():
+    with pytest.raises(SourceError, match="regular-session close"):
+        schwab.parse_chain("SPY", stock_payload(last=712.0), STOCK_CLOSED, CAL)
+
+
+def test_index_after_the_close_needs_no_bars():
+    assert schwab.regular_close("SPX", STOCK_CLOSED, CAL) is None
+    ch = schwab.parse_chain("SPX", payload(), STOCK_CLOSED, CAL)
+    assert ch.spot.basis == "regular_close" and ch.spot.price == 7010.0
+
+
+def test_regular_close_takes_the_daily_candle_and_caches_it_once_settled(monkeypatch):
+    close = CAL.last_close(STOCK_CLOSED)
+    calls = []
+
+    def daily(t, day):
+        calls.append((t, day))
+        return 701.25
+
+    monkeypatch.setattr(schwab, "quote_close", lambda t, d: None)
+    monkeypatch.setattr(schwab, "daily_close", daily)
+    monkeypatch.setattr(schwab, "minute_bars", lambda *a: pytest.fail("the daily candle was there"))
+    schwab._CLOSES.clear()
+    early = close + timedelta(minutes=2)                       # before the auction is final: used, not kept
+    assert schwab.regular_close("spy", early, CAL) == 701.25 and not schwab._CLOSES
+    assert schwab.regular_close("SPY", STOCK_CLOSED, CAL) == 701.25
+    assert schwab.regular_close("SPY", STOCK_CLOSED + timedelta(hours=1), CAL) == 701.25
+    assert calls == [("SPY", date(2026, 11, 20))] * 2
+    assert schwab.regular_close("SPY", AS_OF, CAL) is None                       # in session: Schwab's last
+
+
+def test_regular_close_falls_back_to_the_last_minute_bar_before_the_bell(monkeypatch):
+    close = CAL.last_close(STOCK_CLOSED)
+    monkeypatch.setattr(schwab, "quote_close", lambda t, d: None)
+    monkeypatch.setattr(schwab, "daily_close", lambda t, d: None)
+    monkeypatch.setattr(schwab, "minute_bars", lambda t, d: [
+        {"t": close - timedelta(minutes=2), "o": 1, "h": 1, "l": 1, "c": 700.9},
+        {"t": close - timedelta(minutes=1), "o": 1, "h": 1, "l": 1, "c": 701.1},
+        {"t": close + timedelta(minutes=5), "o": 1, "h": 1, "l": 1, "c": 709.0}])     # after hours: ignored
+    schwab._CLOSES.clear()
+    assert schwab.regular_close("QQQ", STOCK_CLOSED, CAL) == 701.1
+
+
+def test_stock_fetch_after_the_close_uses_the_daily_candle(monkeypatch):
+    schwab._CLOSES.clear()
+    monkeypatch.setattr(schwab, "quote_close", lambda t, d: 699.75)
+    monkeypatch.setattr(schwab, "daily_close", lambda *a: pytest.fail("the official close was there"))
+    monkeypatch.setattr(schwab, "fetch_raw", lambda t, as_of: stock_payload(last=712.0))
+    ch = schwab.fetch_chain("SPY", STOCK_CLOSED, CAL)
+    assert ch.spot.price == 699.75 and ch.spot.basis == "regular_close"
+
+
+def test_class_shares_use_schwabs_slash_and_the_occ_root():
+    assert schwab.market_symbol("brk.b") == "BRK/B"
+    assert schwab._settlement("BRK.B", "BRKB", None) == "PM"
+    assert schwab._settlement("BRK.B", "BRKB1", None) is None
+
+
+def test_a_typed_stock_failing_does_not_turn_the_source_amber(monkeypatch, tmp_path):
+    keys(monkeypatch)
+    tokens(schwab.tokens_path(), datetime.now(UTC) - timedelta(days=1))
+    schwab._fail("XYZ", "Schwab returned no XYZ contracts")
+    assert schwab.status()["state"] == "connected"
+    schwab._fail("SPY", "Schwab answered 500")
+    assert schwab.status()["state"] == "error"
+
+
+def test_live_map_takes_spy_and_stocks_from_schwab_when_connected(monkeypatch):
+    monkeypatch.setattr(schwab, "connected", lambda: True)
+    monkeypatch.setattr(schwab, "fetch_chain", lambda t, now, cal: schwab.parse_chain(t, stock_payload(), now, cal))
+    monkeypatch.setattr(service, "AlpacaSource", lambda *a, **k: pytest.fail("Alpaca must not be called"))
+    assert service.fetch_chain("SPY", "low", now=AS_OF, cal=CAL).feed == "schwab"
+
+
+def test_spy_falls_back_to_alpaca_when_schwab_fails(monkeypatch):
+    monkeypatch.setattr(schwab, "connected", lambda: True)
+    monkeypatch.setattr(schwab, "fetch_chain", lambda *a: (_ for _ in ()).throw(SourceError("Schwab answered 400")))
+    monkeypatch.setattr(service, "AlpacaSource", _FakeAlpaca)
+    ch = service.fetch_chain("SPY", "low", now=AS_OF, cal=CAL)
+    assert ch.feed == "opra" and "Schwab is unavailable (Schwab answered 400)" in ch.warnings[0]
+
+
+def test_vol_drift_reference_survives_a_relaunch(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "CACHE_DIR", tmp_path)
+    monkeypatch.setattr(service, "_VOL_FIRST", {})
+    monkeypatch.setattr(service, "_VOL_LOADED", [True])
+    key = ("SPY", "2026-11-20", "2026-11-25", "PM", "schwab")
+    service._remember_first(key, 0.128, AS_OF, AS_OF)
+    monkeypatch.setattr(service, "_VOL_FIRST", {})             # a new process
+    monkeypatch.setattr(service, "_VOL_LOADED", [False])
+    service._vol_load()
+    assert service._VOL_FIRST[key]["iv"] == 0.128
+
+
+class _Resp:
+    def __init__(self, body, status=200):
+        self.status_code, self._b = status, body
+
+    def json(self):
+        return self._b
+
+
+def test_quote_close_takes_the_regular_market_price_of_that_day(monkeypatch):
+    day = date(2026, 11, 20)
+    t = int(CAL.last_close(STOCK_CLOSED).timestamp() * 1000)
+    body = {"NVDA": {"regular": {"regularMarketLastPrice": 141.44, "regularMarketTradeTime": t}}}
+    keys(monkeypatch)
+    tokens(schwab.tokens_path(), datetime.now(UTC) - timedelta(days=1))
+    monkeypatch.setattr(schwab, "_client", lambda c: type("C", (), {"quotes": lambda self, s, fields: _Resp(body)})())
+    assert schwab.quote_close("NVDA", day) == 141.44
+    assert schwab.quote_close("NVDA", day + timedelta(days=1)) is None     # a price from another session is not used
+
+def test_fetch_raw_chunks_wide_window_and_bounds_strikes(monkeypatch):
+    class FakeResp:
+        def __init__(self, status_code, body, headers=None):
+            self.status_code = status_code
+            self.headers = headers or {}
+            self.content = json.dumps(body).encode("utf-8")
+
+    class FakeClient:
+        def __init__(self):
+            self.calls = []
+
+        def option_chains(self, symbol, **kwargs):
+            self.calls.append((symbol, kwargs))
+            idx = len(self.calls)
+            return FakeResp(200, {
+                "status": "SUCCESS",
+                "callExpDateMap": {f"2027-0{idx}-15:30": {"28000.0": []}},
+                "putExpDateMap": {f"2027-0{idx}-15:30": {"27900.0": []}},
+            })
+
+    fake = FakeClient()
+    monkeypatch.setattr(config, "WINDOW_DAYS", 361)
+    monkeypatch.setattr(schwab, "load_credentials", lambda: ("key", "secret"))
+    monkeypatch.setattr(schwab, "_client", lambda creds: fake)
+    monkeypatch.setattr(schwab._time, "sleep", lambda s: None)
+
+    raw = schwab.fetch_raw("NDX", AS_OF)
+    merged = json.loads(raw)
+
+    assert len(fake.calls) == 6
+    assert all(sym == "$NDX" for sym, _ in fake.calls)
+    assert all(kw.get("strikeCount") == 100 for _, kw in fake.calls)
+    assert len(merged["callExpDateMap"]) == 6
+    assert len(merged["putExpDateMap"]) == 6
+
+def test_fetch_raw_default_window_sends_single_unbounded_request(monkeypatch):
+    class FakeResp:
+        status_code = 200
+        headers = {}
+        content = json.dumps({"status": "SUCCESS", "callExpDateMap": {}, "putExpDateMap": {}}).encode("utf-8")
+
+    class FakeClient:
+        def __init__(self):
+            self.calls = []
+
+        def option_chains(self, symbol, **kwargs):
+            self.calls.append((symbol, kwargs))
+            return FakeResp()
+
+    sleeps = []
+    fake = FakeClient()
+    monkeypatch.setattr(config, "WINDOW_DAYS", 7)
+    monkeypatch.setattr(schwab, "load_credentials", lambda: ("key", "secret"))
+    monkeypatch.setattr(schwab, "_client", lambda creds: fake)
+    monkeypatch.setattr(schwab._time, "sleep", lambda s: sleeps.append(s))
+
+    schwab.fetch_raw("SPX", AS_OF)
+
+    assert len(fake.calls) == 1
+    sym, kwargs = fake.calls[0]
+    assert sym == "$SPX"
+    assert "strikeCount" not in kwargs
+    assert sleeps == []
+
+@pytest.mark.parametrize("mode,expected", [
+    ("int_ok", 1.0),
+    ("int_clamped", 5.0),
+    ("http_date_future_clamped", 5.0),
+    ("http_date_past_clamped", 0.0),
+    ("malformed", 2.0),
+])
+def test_fetch_raw_retries_on_429_and_clamps_retry_after(monkeypatch, mode, expected):
+    from email.utils import format_datetime
+
+    now_utc = datetime.now(UTC)
+    headers_by_mode = {
+        "int_ok": "1",
+        "int_clamped": "120",
+        "http_date_future_clamped": format_datetime(now_utc + timedelta(seconds=120), usegmt=True),
+        "http_date_past_clamped": format_datetime(now_utc - timedelta(seconds=10), usegmt=True),
+        "malformed": "not-a-date-or-number",
+    }
+
+    class FakeResp:
+        def __init__(self, status_code, body=None, headers=None):
+            self.status_code = status_code
+            self.headers = headers or {}
+            self.content = json.dumps(body or {}).encode("utf-8")
+
+    class FakeClient:
+        def __init__(self):
+            self.attempts = 0
+
+        def option_chains(self, symbol, **kwargs):
+            self.attempts += 1
+            if self.attempts == 1:
+                return FakeResp(429, headers={"Retry-After": headers_by_mode[mode]})
+            return FakeResp(200, {
+                "status": "SUCCESS",
+                "callExpDateMap": {"2026-11-23:3": {}},
+                "putExpDateMap": {},
+            })
+
+    sleeps = []
+    fake = FakeClient()
+    monkeypatch.setattr(config, "WINDOW_DAYS", 7)
+    monkeypatch.setattr(schwab, "load_credentials", lambda: ("key", "secret"))
+    monkeypatch.setattr(schwab, "_client", lambda creds: fake)
+    monkeypatch.setattr(schwab._time, "sleep", lambda s: sleeps.append(s))
+
+    raw = schwab.fetch_raw("QQQ", AS_OF)
+    data = json.loads(raw)
+
+    assert fake.attempts == 2
+    assert sleeps == [expected]
+    assert "2026-11-23:3" in data["callExpDateMap"]

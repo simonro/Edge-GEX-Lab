@@ -52,6 +52,8 @@ class Contract:
     iv_donor: str | None = None     # symbol whose IV is in use when iv_shared
     iv_donor_ts: datetime | None = None  # the donor's IV time (its iv_ts)
     last_trade_date: str | None = None   # vendor close_price_date (Alpaca); decodes a null OI record
+    volume: int | None = None       # contracts traded today (the session of as_of); None = unknown. No side, and it
+                                    # counts opening and closing trades alike. Display only (heatmap positions toggle).
     gamma: float | None = None
     gex: float | None = None        # signed, dollars per 1% move
     T: float | None = None          # years to settlement at as_of

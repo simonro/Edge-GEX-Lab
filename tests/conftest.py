@@ -12,9 +12,38 @@ def pytest_configure(config):  # noqa: D103
 
 
 @pytest.fixture(autouse=True)
+def _straddle_anchor_in_tmp(monkeypatch, tmp_path):
+    """No test writes a straddle move anchor into the real data/levels folder."""
+    from gexlab import straddle
+    monkeypatch.setattr(straddle, "_path",
+                        lambda ticker, d: tmp_path / "levels" / f"{ticker.upper()}_{d.isoformat()}_straddle.json")
+
+
+@pytest.fixture(autouse=True)
+def _heat_minutes_in_tmp(monkeypatch, tmp_path):
+    """No test reads or writes the real saved minutes of the heat views."""
+    monkeypatch.setattr(gconfig, "HEAT_DIR", tmp_path / "heat")
+
+
+@pytest.fixture(autouse=True)
 def _no_update_check(monkeypatch):
     """Tests never ask GitHub for releases; test_update_check turns it back on with an injected fetch."""
     monkeypatch.setenv("GEXLAB_NO_UPDATE_CHECK", "1")
+
+
+@pytest.fixture(autouse=True)
+def _no_schwab(monkeypatch, tmp_path):
+    """Tests never see your Schwab keys or sign-in: keys come only from what a test sets, and the sign-in file is
+    a fresh path under tmp_path."""
+    from gexlab.sources import schwab
+    for k in ("SCHWAB_APP_KEY", "SCHWAB_APP_SECRET", "SCHWAB_CALLBACK_URL", "SCHWAB_ENV_FILE"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("SCHWAB_TOKENS_DB", str(tmp_path / "schwab_tokens.db"))
+    monkeypatch.setattr(schwab, "PROJECT_ENV", tmp_path / "no_project.env")
+    monkeypatch.setattr(gconfig, "SOURCE_PREFS_FILE", tmp_path / "source_prefs.json")
+    monkeypatch.setattr(schwab, "_STATE", {"client": None, "client_key": None, "last_error": None,
+                                           "last_ok": None})
+    monkeypatch.setattr(schwab, "_FAILS", {})
 
 
 @pytest.fixture(autouse=True)

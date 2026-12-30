@@ -132,6 +132,20 @@ export default function GexProfile({ map, levels, rangePct, showCurve, frozen, h
   }
   if (map.signed && inRange(levels.nearest_zero_gamma))
     tags.push({ key: "zg", y: y(levels.nearest_zero_gamma), label: `GAMMA FLIP${at10}`, value: fw(levels.nearest_zero_gamma, px(levels.nearest_zero_gamma, map.ticker)), fill: "#000", ink: C.zero, stroke: C.zero, line: C.zero, dash: "2 3", w: 1.5 });
+  // Expected move band (the 0DTE straddle): the day's anchor (first valid 0DTE straddle from 10:00 ET), or the live band before 10:00.
+  const smv = map.straddle_move;
+  const band = smv && (smv.phase === "anchored" || smv.phase === "pre_anchor") ? smv.band : null;
+  if (band) {
+    const mv = fmtPrice(band.move * (fut?.ratio ?? 1), fut || map.ticker === "SPX" || map.ticker === "NDX" ? 1 : 2); // futures points in the Futures view
+    const lv = smv?.phase === "pre_anchor" ? " LIVE" : "";
+    const fu = fut ? ` ${fut.root}` : "";
+    // An edge outside the zoom pins to that border with an arrow and its real price, so both sides always show.
+    const up = inRange(band.upper) ? "" : band.upper > hi ? "▲ " : "▼ ";
+    const dn = inRange(band.lower) ? "" : band.lower < lo ? "▼ " : "▲ ";
+    const edgeY = (p: number) => (p > hi ? T : p < lo ? B : y(p));
+    tags.push({ key: "smu", y: edgeY(band.upper), label: `${up}EXPECTED MOVE +${mv}${lv}${fu}`, value: fw(band.upper, px(band.upper, map.ticker)), fill: "#000", ink: C.muted, stroke: C.muted, line: C.muted, dash: "6 4", w: up ? 1.5 : 1 });
+    tags.push({ key: "sml", y: edgeY(band.lower), label: `${dn}EXPECTED MOVE -${mv}${lv}${fu}`, value: fw(band.lower, px(band.lower, map.ticker)), fill: "#000", ink: C.muted, stroke: C.muted, line: C.muted, dash: "6 4", w: dn ? 1.5 : 1 });
+  }
   if (spot >= lo && spot <= hi) tags.push({ key: "sp", y: y(spot), label: fut ? `SPOT ${fut.root}` : "SPOT", value: fw(spot, px(spot, map.ticker)), fill: C.spot, ink: "#000", line: C.spot, dash: "5 4", w: 1.2 });
 
   const labelW = (t: Tag) => t.label.length * 0.68 * F.tagLabel;

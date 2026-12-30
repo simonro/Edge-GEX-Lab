@@ -30,7 +30,7 @@ These decide most review questions, so they are worth knowing before you start:
 Requirements: Python 3.11 or newer, Node.js LTS, and Alpaca API keys for SPY, QQQ and stocks (SPX
 and NDX work without them).
 
-On Windows, run `setup.bat` once and `launch.bat` to start. By hand:
+On Windows, run `install.bat` once (it asks before installing Python or Node.js) and `launch.bat` to start. By hand:
 
 ```bash
 python -m venv .venv
