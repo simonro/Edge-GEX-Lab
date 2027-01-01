@@ -356,3 +356,7 @@ FUTURES_BASIS_WINDOW_S = 300     # The parity basis shown is the median over the
                                  # 12:15:59 ET) gave 187.86 and 193.26, because NDX option spreads run 30 to 50 points and the
                                  # per-strike forwards bounce about 4 points; SPX strikes agreed within 0.3. The true basis
                                  # only decays with carry (about 0.7 point a day on Dec SPX), so 5 minutes loses nothing real.
+
+# ---------------------------------------------------------------- heatmap VEX view (display only)
+VEX_MIN_T_H = 0.5                # Board VEX zeroes contracts under 30 min to settlement: 0DTE vanna spikes as
+                                 # 1 / sqrt(T) near expiry, so clamping avoids misleading late-day cells (labeled).

@@ -132,6 +132,29 @@ def rho(S, K, T, r, sigma, option_type: OptionType, q=0.0) -> float:
     return -K * T * math.exp(-r * T) * _N(-d2) / 100.0
 
 
+def vanna(S, K, T, r, sigma, q=0.0, min_t_years: float | None = None) -> float:
+    """dDelta/dSigma (per 1.0 absolute vol move). Identical for calls and puts.
+
+    Returns 0.0 when inputs are non-positive, non-finite, outside [IV_MIN, IV_MAX],
+    or when T < min_t_years (defaults to config.VEX_MIN_T_H to avoid late-day spikes).
+    """
+    from gexlab import config
+
+    cutoff = config.VEX_MIN_T_H / (365.0 * 24.0) if min_t_years is None else min_t_years
+    if not all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+               for x in (S, K, T, r, sigma, q, cutoff)):
+        return 0.0
+    if S <= 0 or K <= 0 or T <= 0 or T < cutoff or sigma <= 0:
+        return 0.0
+    if not (config.IV_MIN <= sigma <= config.IV_MAX):
+        return 0.0
+    d1, d2 = _d1_d2(S, K, T, r, sigma, q)
+    if not (math.isfinite(d1) and math.isfinite(d2)):
+        return 0.0
+    val = -math.exp(-q * T) * _n(d1) * (d2 / sigma)
+    return float(val) if math.isfinite(val) else 0.0
+
+
 def all_greeks(S, K, T, r, sigma, option_type: OptionType, q=0.0) -> dict:
     """Price + all Greeks in one dict."""
     return {

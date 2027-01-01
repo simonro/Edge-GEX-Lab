@@ -785,7 +785,20 @@ export interface HeatMap {
   strikes: number[];
   levels: HeatLevels;
   /** board */
-  expiries?: { expiry: string; call: (number | null)[]; put: (number | null)[] }[];
+  expiries?: {
+    expiry: string;
+    call: (number | null)[];
+    put: (number | null)[];
+    /** board VEX: USD per +1 vol pt (+0.01 IV), calls +, puts - */
+    vex_call?: (number | null)[];
+    vex_put?: (number | null)[];
+    /** true when the cell includes 0DTE contracts zeroed under vex_min_t_hours */
+    vex_clamped?: boolean[];
+  }[];
+  /** board: 0DTE cutoff in hours below which VEX is clamped to 0 */
+  vex_min_t_hours?: number;
+  /** board: relative floor (share of max |GEX| / |VEX|) for neutral Align cells */
+  align_rel_floor?: number;
   /** session, profiles, pane */
   candles?: HeatCandles;
   now?: { gex: (number | null)[]; charm: (number | null)[] };
