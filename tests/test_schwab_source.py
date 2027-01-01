@@ -797,3 +797,161 @@ def test_fetch_raw_retries_on_429_and_clamps_retry_after(monkeypatch, mode, expe
     assert fake.attempts == 2
     assert sleeps == [expected]
     assert "2026-11-23:3" in data["callExpDateMap"]
+
+def test_parse_chain_warns_on_wide_window_strike_cap_and_partial_chunks(monkeypatch):
+    class FakeResp:
+        def __init__(self, body):
+            self.status_code = 200
+            self.headers = {}
+            self.content = json.dumps(body).encode("utf-8")
+
+    class FakeClient:
+        def __init__(self):
+            self.calls = 0
+
+        def option_chains(self, symbol, **kwargs):
+            self.calls += 1
+            # Call 1: chunk 1 succeeds
+            if self.calls == 1:
+                return FakeResp({
+                    "status": "SUCCESS",
+                    "underlying": {"last": 6000.0, "tradeTime": 1795186800000},
+                    "callExpDateMap": {
+                        "2026-11-20:0": {
+                            "6000.0": [{
+                                "symbol": "SPXW  261120C06000000",
+                                "strikePrice": 6000.0,
+                                "bid": 10.0,
+                                "ask": 10.5,
+                                "openInterest": 500,
+                                "volatility": 15.0,
+                            }]
+                        }
+                    },
+                    "putExpDateMap": {},
+                })
+            # Calls 2 & 3: chunk 2 returns FAILED on initial try + 1 retry
+            if self.calls in (2, 3):
+                return FakeResp({"status": "FAILED", "callExpDateMap": {}, "putExpDateMap": {}})
+            # Calls 4 & 5: chunk 3 returns empty maps on initial try + 1 retry
+            return FakeResp({"status": "SUCCESS", "callExpDateMap": {}, "putExpDateMap": {}})
+
+    fake = FakeClient()
+    monkeypatch.setattr(config, "WINDOW_DAYS", 150)
+    monkeypatch.setattr(schwab, "load_credentials", lambda: ("key", "secret"))
+    monkeypatch.setattr(schwab, "_client", lambda creds: fake)
+    monkeypatch.setattr(schwab._time, "sleep", lambda s: None)
+
+    raw = schwab.fetch_raw("SPX", AS_OF)
+    chain = schwab.parse_chain("SPX", raw, AS_OF, cal=None)
+
+    assert not chain.complete
+    assert chain.requests == 5
+    assert any("100 strikes" in w for w in chain.warnings)
+    assert any("status FAILED" in w for w in chain.warnings)
+    assert any("returned empty" in w for w in chain.warnings)
+
+
+def test_parse_chain_recovers_transient_chunk_failure_on_retry(monkeypatch):
+    class FakeResp:
+        def __init__(self, body):
+            self.status_code = 200
+            self.headers = {}
+            self.content = json.dumps(body).encode("utf-8")
+
+    class FakeClient:
+        def __init__(self):
+            self.calls = 0
+
+        def option_chains(self, symbol, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                return FakeResp({
+                    "status": "SUCCESS",
+                    "underlying": {"last": 6000.0, "tradeTime": 1795186800000},
+                    "callExpDateMap": {
+                        "2026-11-20:0": {
+                            "6000.0": [{
+                                "symbol": "SPXW  261120C06000000",
+                                "strikePrice": 6000.0,
+                                "bid": 10.0,
+                                "ask": 10.5,
+                                "openInterest": 500,
+                                "volatility": 15.0,
+                            }]
+                        }
+                    },
+                    "putExpDateMap": {},
+                })
+            # Call 2: chunk 2 fails transiently; Call 3: retry succeeds with contract data
+            if self.calls == 2:
+                return FakeResp({"status": "FAILED", "callExpDateMap": {}, "putExpDateMap": {}})
+            return FakeResp({
+                "status": "SUCCESS",
+                "callExpDateMap": {
+                    "2027-01-15:56": {
+                        "6050.0": [{
+                            "symbol": "SPX   270115C06050000",
+                            "strikePrice": 6050.0,
+                            "bid": 20.0,
+                            "ask": 21.0,
+                            "openInterest": 800,
+                            "volatility": 16.0,
+                        }]
+                    }
+                },
+                "putExpDateMap": {},
+            })
+
+    fake = FakeClient()
+    monkeypatch.setattr(config, "WINDOW_DAYS", 90)
+    monkeypatch.setattr(schwab, "load_credentials", lambda: ("key", "secret"))
+    monkeypatch.setattr(schwab, "_client", lambda creds: fake)
+    monkeypatch.setattr(schwab._time, "sleep", lambda s: None)
+
+    raw = schwab.fetch_raw("SPX", AS_OF)
+    chain = schwab.parse_chain("SPX", raw, AS_OF, cal=None)
+
+    assert fake.calls == 3
+    assert chain.requests == 3
+    assert len(chain.contracts) == 2
+    assert len(chain.warnings) == 1
+    assert "100 strikes" in chain.warnings[0]
+
+
+def test_parse_chain_default_window_has_no_wide_window_warnings(monkeypatch):
+    class FakeResp:
+        status_code = 200
+        headers = {}
+        content = json.dumps({
+            "status": "SUCCESS",
+            "underlying": {"last": 6000.0, "tradeTime": 1795186800000},
+            "callExpDateMap": {
+                "2026-11-20:0": {
+                    "6000.0": [{
+                        "symbol": "SPXW  261120C06000000",
+                        "strikePrice": 6000.0,
+                        "bid": 10.0,
+                        "ask": 10.5,
+                        "openInterest": 500,
+                        "volatility": 15.0,
+                    }]
+                }
+            },
+            "putExpDateMap": {},
+        }).encode("utf-8")
+
+    class FakeClient:
+        def option_chains(self, symbol, **kwargs):
+            return FakeResp()
+
+    monkeypatch.setattr(config, "WINDOW_DAYS", 7)
+    monkeypatch.setattr(schwab, "load_credentials", lambda: ("key", "secret"))
+    monkeypatch.setattr(schwab, "_client", lambda creds: FakeClient())
+
+    raw = schwab.fetch_raw("SPX", AS_OF)
+    chain = schwab.parse_chain("SPX", raw, AS_OF, cal=None)
+
+    assert chain.complete
+    assert chain.requests == 1
+    assert chain.warnings == []

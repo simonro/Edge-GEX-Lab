@@ -279,6 +279,11 @@ def _retry_after_seconds(header_val: str | None, default: float = 2.0, cap: floa
             return default
     return min(max(secs, 0.0), cap)
 
+def _chunk_incomplete(chunk: dict) -> bool:
+    calls = chunk.get("callExpDateMap") or {}
+    puts = chunk.get("putExpDateMap") or {}
+    return chunk.get("status") != "SUCCESS" or (not calls and not puts)
+
 def fetch_raw(ticker: str, as_of: datetime, dates: tuple | None = None) -> bytes:
     """The chain from Schwab: single call on default 0-7d windows, chunked + paced on wide windows."""
     creds = load_credentials()
@@ -293,12 +298,13 @@ def fetch_raw(ticker: str, as_of: datetime, dates: tuple | None = None) -> bytes
     step = timedelta(days=60 if sym.startswith("$") else 90)
     merged_data = None
     cur_lo = lo
-    first_call = True
+    requests_count = 0
+    bad_statuses: list[str] = []
+    empty_chunks = 0
 
     while cur_lo <= hi:
-        if not first_call:
+        if requests_count > 0:
             _time.sleep(0.35)
-        first_call = False
 
         cur_hi = min(cur_lo + step, hi)
         kwargs = dict(
@@ -311,9 +317,11 @@ def fetch_raw(ticker: str, as_of: datetime, dates: tuple | None = None) -> bytes
             kwargs["strikeCount"] = 100
 
         r = client.option_chains(sym, **kwargs)
+        requests_count += 1
         if r.status_code == 429:
             _time.sleep(_retry_after_seconds(r.headers.get("Retry-After")))
             r = client.option_chains(sym, **kwargs)
+            requests_count += 1
 
         if r.status_code == 401:
             _drop_client()
@@ -322,13 +330,35 @@ def fetch_raw(ticker: str, as_of: datetime, dates: tuple | None = None) -> bytes
             raise SourceError(f"Schwab answered {r.status_code}", status=r.status_code)
 
         chunk = json.loads(r.content)
+        if wide_window and merged_data is not None and _chunk_incomplete(chunk):
+            _time.sleep(0.35)
+            r2 = client.option_chains(sym, **kwargs)
+            requests_count += 1
+            if r2.status_code == 200:
+                chunk = json.loads(r2.content)
+
+        calls = chunk.get("callExpDateMap") or {}
+        puts = chunk.get("putExpDateMap") or {}
         if merged_data is None:
             merged_data = chunk
         else:
-            merged_data.setdefault("callExpDateMap", {}).update(chunk.get("callExpDateMap", {}))
-            merged_data.setdefault("putExpDateMap", {}).update(chunk.get("putExpDateMap", {}))
+            status = chunk.get("status")
+            if status != "SUCCESS":
+                bad_statuses.append(str(status))
+            elif not calls and not puts:
+                empty_chunks += 1
+            merged_data.setdefault("callExpDateMap", {}).update(calls)
+            merged_data.setdefault("putExpDateMap", {}).update(puts)
 
         cur_lo = cur_hi + timedelta(days=1)
+
+    if merged_data is not None and (wide_window or bad_statuses or empty_chunks):
+        merged_data["_gexlab_meta"] = {
+            "strike_capped": wide_window,
+            "bad_statuses": bad_statuses,
+            "empty_chunks": empty_chunks,
+            "requests": requests_count,
+        }
 
     return json.dumps(merged_data).encode("utf-8")
 
@@ -479,10 +509,24 @@ def parse_chain(ticker: str, body: bytes, as_of: datetime, cal: TradingCalendar 
                     contracts.append(c)
     if not contracts:
         raise SourceError(f"Schwab returned no {ticker} contracts in the 0 to {config.WINDOW_DAYS} day window")
+    meta = j.get("_gexlab_meta") or {}
+    warnings: list[str] = []
+    if meta.get("strike_capped"):
+        warnings.append("Wide window: Schwab requests are capped at 100 strikes near the money per chunk, "
+                        "so far out-of-the-money strikes may be omitted.")
+    bad_statuses = meta.get("bad_statuses") or []
+    if bad_statuses:
+        shown = ", ".join(dict.fromkeys(bad_statuses))
+        warnings.append(f"Wide window: one or more Schwab date chunks returned status {shown}, "
+                        "so some expirations may be missing.")
+    if meta.get("empty_chunks"):
+        warnings.append("Wide window: one or more Schwab date chunks returned empty, "
+                        "so later expirations may be missing.")
     n_oi = sum(1 for c in contracts if c.oi is not None)
     return Chain(ticker=ticker, as_of=as_of, spot=spot, feed="schwab", contracts=contracts, oi_date=oi_date,
-                 source_ts=newest, complete=True,
-                 raw_hash=hashlib.sha256(len(body).to_bytes(8, "big") + body).hexdigest(), warnings=[], requests=1,
+                 source_ts=newest, complete=not warnings,
+                 raw_hash=hashlib.sha256(len(body).to_bytes(8, "big") + body).hexdigest(), warnings=warnings,
+                 requests=int(meta.get("requests") or 1),
                  valuation_ts=t_ref, oi_source="schwab",
                  oi_info={"source": "schwab", "basis": "inferred",
                           "label": f"OI: Schwab ({_fmt_day(oi_date)}, prior session)", "oi_date": oi_date,
